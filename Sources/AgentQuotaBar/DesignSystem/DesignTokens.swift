@@ -117,7 +117,7 @@ enum DesignTokens {
     }
 
     enum Layout {
-        static let popoverWidth: CGFloat = 520
+        static let popoverWidth: CGFloat = 440
         static let settingsWidth: CGFloat = 480
         static let settingsMinHeight: CGFloat = 400
         static let settingsTabIconSize: CGFloat = 16
@@ -126,7 +126,7 @@ enum DesignTokens {
 
         static let headerButtonSize: CGFloat = 26
 
-        static let chartAspectRatio: CGFloat = 4.0 / 3.0
+        static let chartAspectRatio: CGFloat = 16.0 / 9.0
         static let chartGridDivisions: Int = 4
         static let chartLabelHeight: CGFloat = 12
         static let chartLabelGap: CGFloat = 3
