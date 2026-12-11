@@ -3,7 +3,7 @@ import AgentQuotaCore
 
 /// Popover chart viewer. Persisted by raw value, so keep the cases' raw values stable.
 enum PopoverChartLayout: String, CaseIterable, Identifiable {
-    /// One small pace plot per provider (default).
+    /// One small pace plot per provider, with a marker per account (default).
     case byProvider
     /// One pace plot per window slot (5-hour/daily and weekly) with every provider on it.
     case byWindow
@@ -21,6 +21,9 @@ enum PopoverChartLayout: String, CaseIterable, Identifiable {
 /// Pace plots in the selected layout plus the marker legend.
 struct UsageChartCardView: View {
     let summaries: [ProviderUsageSummary]
+    /// Set only for providers with several accounts shown.
+    let accountTitles: [AccountID: String]
+    let accountColors: [AccountID: Color]
     let layout: PopoverChartLayout
     let now: Date
 
@@ -40,9 +43,9 @@ struct UsageChartCardView: View {
 
     private var providerCharts: some View {
         HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
-            ForEach(summaries) { summary in
-                PacePlotView(markers: UsageSlot.allCases.compactMap { slot in
-                    marker(for: summary, slot: slot)
+            ForEach(shownProviders) { provider in
+                PacePlotView(markers: summaries.filter { $0.provider == provider }.flatMap { summary in
+                    UsageSlot.allCases.compactMap { slot in marker(for: summary, slot: slot) }
                 })
             }
         }
@@ -56,6 +59,10 @@ struct UsageChartCardView: View {
                 })
             }
         }
+    }
+
+    private var shownProviders: [ProviderID] {
+        ProviderID.allCases.filter { provider in summaries.contains { $0.provider == provider } }
     }
 
     private var legend: some View {
@@ -81,16 +88,18 @@ struct UsageChartCardView: View {
             return nil
         }
         let percent = "\(Int(window.usedPercent.rounded()))%"
+        let name = accountTitles[summary.account].map { "\(summary.provider.displayName) · \($0)" }
+            ?? summary.provider.displayName
         return PacePlotMarker(
-            id: "\(summary.provider.rawValue).\(slot.rawValue)",
+            id: "\(summary.account.rawValue).\(slot.rawValue)",
             x: elapsed,
             y: window.usedPercent / 100,
-            color: DesignTokens.Colors.provider(summary.provider),
+            color: accountColors[summary.account] ?? DesignTokens.Colors.provider(summary.provider),
             style: slot == .weekly ? .filled : .ring,
             label: percent,
             help: L10n.format(
                 "popover.marker_help",
-                summary.provider.displayName,
+                name,
                 L10n.slotTitle(slot),
                 percent,
                 L10n.resetClockText(until: window.resetsAt, now: now)

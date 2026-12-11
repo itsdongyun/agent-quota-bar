@@ -40,7 +40,8 @@ struct PacePlotView: View {
                     if let center = labelCenters[marker.id] {
                         Text(marker.label)
                             .font(Font(DesignTokens.Typography.chartLabel))
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            // The marker's own color ties the label to it.
+                            .foregroundStyle(marker.color)
                             .fixedSize()
                             .position(center)
                             .allowsHitTesting(false)
@@ -105,109 +106,101 @@ struct PacePlotView: View {
         )
     }
 
-    /// A label's wanted spot: level with its marker, on the right unless that overflows.
-    private struct LabelSlot {
-        let id: String
-        let label: String
-        let anchor: CGPoint
-        let desiredY: CGFloat
-        let width: CGFloat
-    }
-
-    /// Places each label beside its marker, level with it. Overlapping labels are grouped into one
-    /// column clear of their markers; identical labels in the same group collapse into a single
-    /// label instead of stacking duplicate percentages, while distinct labels stack in vertical order.
+    /// Places each label next to its own marker: right, left, above, below, then the corners, taking the
+    /// first spot that stays in the plot and clear of every marker and placed label. The most hemmed-in
+    /// markers choose first. When no spot is clear, the one overlapping least is used, so a label never
+    /// drifts away from its marker. Markers with the same label on nearly the same spot share one label.
     private func placeLabels(in size: CGSize) -> [String: CGPoint] {
         let labelHeight = DesignTokens.Layout.chartLabelHeight
-        let markerRadius = DesignTokens.Layout.chartMarkerSize / 2
-        let labelGap = DesignTokens.Layout.chartLabelGap
-        let inset = markerRadius + labelGap
+        let markerSize = DesignTokens.Layout.chartMarkerSize
+        let markerRadius = markerSize / 2
+        let gap = DesignTokens.Layout.chartLabelGap
+        let inset = markerRadius + gap
+        // Labels may reach half a line past the top and bottom edges: the plot is padded for that.
+        let bounds = CGRect(x: 0, y: -labelHeight / 2, width: size.width, height: size.height + labelHeight)
 
-        let slots = markers.map { marker -> LabelSlot in
-            let anchor = position(of: marker, in: size)
-            let width = marker.label.size(withAttributes: [.font: DesignTokens.Typography.chartLabel]).width
-            return LabelSlot(
+        struct Item {
+            let id: String
+            let label: String
+            let anchor: CGPoint
+            let width: CGFloat
+        }
+
+        let items = markers.map { marker in
+            Item(
                 id: marker.id,
                 label: marker.label,
-                anchor: anchor,
-                desiredY: anchor.y,
-                width: width
+                anchor: position(of: marker, in: size),
+                width: marker.label.size(withAttributes: [.font: DesignTokens.Typography.chartLabel]).width
             )
         }
-
-        func markerRect(for slot: LabelSlot) -> CGRect {
-            CGRect(
-                x: slot.anchor.x - inset,
-                y: slot.anchor.y - markerRadius,
-                width: inset * 2,
-                height: DesignTokens.Layout.chartMarkerSize
-            )
+        let markerRects = items.map { item in
+            CGRect(x: item.anchor.x - markerRadius, y: item.anchor.y - markerRadius, width: markerSize, height: markerSize)
         }
 
-        func layout(_ group: [LabelSlot]) -> [(id: String, rect: CGRect)] {
-            var indexByLabel: [String: Int] = [:]
-            var collapsed: [(id: String, sumY: CGFloat, count: Int, width: CGFloat)] = []
-            for slot in group.sorted(by: { $0.desiredY < $1.desiredY }) {
-                if let index = indexByLabel[slot.label] {
-                    collapsed[index].sumY += slot.desiredY
-                    collapsed[index].count += 1
-                } else {
-                    indexByLabel[slot.label] = collapsed.count
-                    collapsed.append((slot.id, slot.desiredY, 1, slot.width))
+        func candidates(for item: Item) -> [CGRect] {
+            let ax = item.anchor.x
+            let ay = item.anchor.y
+            let w = item.width
+            let aboveY = ay - inset - labelHeight
+            let belowY = ay + inset
+            let levelY = ay - labelHeight / 2
+            let spots = [
+                CGRect(x: ax + inset, y: levelY, width: w, height: labelHeight),
+                CGRect(x: ax - inset - w, y: levelY, width: w, height: labelHeight),
+                CGRect(x: ax - w / 2, y: aboveY, width: w, height: labelHeight),
+                CGRect(x: ax - w / 2, y: belowY, width: w, height: labelHeight),
+                CGRect(x: ax, y: aboveY, width: w, height: labelHeight),
+                CGRect(x: ax - w, y: aboveY, width: w, height: labelHeight),
+                CGRect(x: ax, y: belowY, width: w, height: labelHeight),
+                CGRect(x: ax - w, y: belowY, width: w, height: labelHeight),
+            ]
+            // A spot above or below may slide sideways to stay in the plot; a spot beside may not, or it
+            // would cover its own marker.
+            return spots.enumerated().compactMap { index, rect in
+                var rect = rect
+                if index >= 2 {
+                    rect.origin.x = min(max(rect.minX, bounds.minX), bounds.maxX - w)
                 }
-            }
-            let visible = collapsed
-                .map { (id: $0.id, desiredY: $0.sumY / CGFloat($0.count), width: $0.width) }
-                .sorted { $0.desiredY < $1.desiredY }
-
-            let span = CGFloat(visible.count - 1) * labelHeight
-            let meanY = visible.map(\.desiredY).reduce(0, +) / CGFloat(visible.count)
-            let topY = max(0, min(size.height - span, meanY - span / 2))
-
-            // Keep the label column clear of every marker in the group.
-            let maxAnchorX = group.map(\.anchor.x).max() ?? 0
-            let minAnchorX = group.map(\.anchor.x).min() ?? 0
-            let maxWidth = visible.map(\.width).max() ?? 0
-            let placeOnRight = maxAnchorX + inset + maxWidth <= size.width || minAnchorX - inset - maxWidth < 0
-            let rightEdge = maxAnchorX + inset
-            let leftEdge = minAnchorX - inset
-
-            return visible.enumerated().map { index, item in
-                let minX = placeOnRight ? rightEdge : leftEdge - item.width
-                let centerY = topY + CGFloat(index) * labelHeight
-                return (item.id, CGRect(x: minX, y: centerY - labelHeight / 2, width: item.width, height: labelHeight))
+                return bounds.contains(rect) ? rect : nil
             }
         }
 
-        func intersectsAny(_ rects: [CGRect], _ targets: [CGRect]) -> Bool {
-            rects.contains { rect in
-                targets.contains { $0.insetBy(dx: 0.5, dy: 0.5).intersects(rect.insetBy(dx: 0.5, dy: 0.5)) }
+        func overlap(_ rect: CGRect, _ others: [CGRect]) -> CGFloat {
+            others.reduce(0) { total, other in
+                let shared = rect.insetBy(dx: 0.5, dy: 0.5).intersection(other.insetBy(dx: 0.5, dy: 0.5))
+                return total + (shared.isNull ? 0 : shared.width * shared.height)
             }
         }
 
-        func overlaps(_ a: [LabelSlot], _ b: [LabelSlot]) -> Bool {
-            let aRects = layout(a).map(\.rect)
-            let bRects = layout(b).map(\.rect)
-            return intersectsAny(aRects, bRects)
-                || intersectsAny(aRects, b.map(markerRect))
-                || intersectsAny(bRects, a.map(markerRect))
-        }
-
-        var groups: [[LabelSlot]] = []
-        for slot in slots.sorted(by: { $0.desiredY < $1.desiredY }) {
-            var current = [slot]
-            // Keep merging until the growing stack no longer overlaps any other stack or marker.
-            while let index = groups.firstIndex(where: { overlaps($0, current) }) {
-                current += groups.remove(at: index)
+        // Identical labels on (nearly) the same spot would only repeat each other.
+        var shown: [Int] = []
+        for index in items.indices {
+            let item = items[index]
+            let repeats = shown.contains { other in
+                items[other].label == item.label
+                    && hypot(items[other].anchor.x - item.anchor.x, items[other].anchor.y - item.anchor.y) <= markerSize
             }
-            groups.append(current)
+            if !repeats { shown.append(index) }
         }
 
+        let freeSpotCounts = Dictionary(uniqueKeysWithValues: shown.map { index in
+            (index, candidates(for: items[index]).filter { overlap($0, markerRects) == 0 }.count)
+        })
+        let order = shown.sorted { (freeSpotCounts[$0] ?? 0, $0) < (freeSpotCounts[$1] ?? 0, $1) }
+
+        var placed: [CGRect] = []
         var result: [String: CGPoint] = [:]
-        for group in groups {
-            for (id, rect) in layout(group) {
-                result[id] = CGPoint(x: rect.midX, y: rect.midY)
-            }
+        for index in order {
+            let item = items[index]
+            let spots = candidates(for: item)
+            let obstacles = markerRects + placed
+            let fallback = CGRect(x: item.anchor.x + inset, y: item.anchor.y - labelHeight / 2, width: item.width, height: labelHeight)
+            let best = spots.first { overlap($0, obstacles) == 0 }
+                ?? spots.min { overlap($0, obstacles) < overlap($1, obstacles) }
+                ?? fallback
+            placed.append(best)
+            result[item.id] = CGPoint(x: best.midX, y: best.midY)
         }
         return result
     }

@@ -9,7 +9,7 @@ struct AgentQuotaBarApp: App {
     @AppStorage("AgentQuotaBar.MenuBarStyle") private var menuBarStyle: MenuBarStyle = .ringsWithPercent
     @State private var store: QuotaStore
     @State private var launchAtLogin: LaunchAtLoginManager
-    @State private var claudeLogin: ClaudeLoginCoordinator
+    @State private var accountLogin: AccountLoginCoordinator
     @State private var wakeObserver: SystemWakeObserver
 
     init() {
@@ -18,7 +18,7 @@ struct AgentQuotaBarApp: App {
         let quotaStore = QuotaStore()
         _store = State(initialValue: quotaStore)
         _launchAtLogin = State(initialValue: LaunchAtLoginManager())
-        _claudeLogin = State(initialValue: ClaudeLoginCoordinator(store: quotaStore))
+        _accountLogin = State(initialValue: AccountLoginCoordinator(store: quotaStore))
         _wakeObserver = State(initialValue: SystemWakeObserver { quotaStore.handleSystemWake() })
         quotaStore.start()
     }
@@ -30,6 +30,7 @@ struct AgentQuotaBarApp: App {
                 chartLayout: chartLayout,
                 resetLayout: resetLayout
             )
+            .background(MenuBarPopoverCentering())
         } label: {
             let rings = menuBarRings()
             MenuBarIconView(style: menuBarStyle, rings: rings.rings, accessibilityText: rings.accessibilityText)
@@ -40,7 +41,7 @@ struct AgentQuotaBarApp: App {
             SettingsView(
                 store: store,
                 launchAtLogin: launchAtLogin,
-                claudeLogin: claudeLogin,
+                accountLogin: accountLogin,
                 menuBarStyle: $menuBarStyle,
                 chartLayout: $chartLayout,
                 resetLayout: $resetLayout
@@ -50,20 +51,20 @@ struct AgentQuotaBarApp: App {
         .windowResizability(.contentSize)
     }
 
-    /// Each ring shows the provider's short-term (5-hour, or daily where that is the short window) usage
-    /// in the provider's fixed color. A provider without a short window shows an empty ring.
+    /// Each ring shows the provider's short-term (5-hour, or daily where that is the short window) usage.
+    /// A provider without a short window shows an empty ring. With several accounts, each account gets an
+    /// arc in its shade of the provider color, the most used underneath, and the number is the least used.
     private func menuBarRings() -> (rings: [MenuBarRing], accessibilityText: String) {
         var parts: [String] = []
         let now = Date()
-        let rings = store.usageSummaries(now: now).map { summary in
-            let window = summary.short
-            if let window {
-                parts.append("\(summary.provider.displayName) \(Int(window.usedPercent.rounded()))%")
+        let rings = UsageSummaryMath.shortUsageByProvider(store.usageSummaries(now: now)).map { entry in
+            if !entry.usages.isEmpty {
+                let percents = entry.usages.reversed().map { "\(Int($0.usedPercent.rounded()))%" }
+                parts.append("\(entry.provider.displayName) \(percents.joined(separator: ", "))")
             }
             return MenuBarRing(
-                provider: summary.provider,
-                fraction: window.map { $0.usedPercent / 100 },
-                color: DesignTokens.Colors.provider(summary.provider)
+                provider: entry.provider,
+                arcs: entry.usages.map { MenuBarRing.Arc(fraction: $0.usedPercent / 100, accountIndex: $0.index) }
             )
         }
         let title = L10n.string("app.title")

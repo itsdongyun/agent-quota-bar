@@ -68,17 +68,24 @@ final class InMemorySettingsStore: QuotaSettingsStoring, @unchecked Sendable {
 
 final class InMemorySnapshotStore: QuotaSnapshotStoring, @unchecked Sendable {
     private let lock = NSLock()
-    var stored: [ProviderID: ProviderQuotaSnapshot]
+    var stored: [AccountID: ProviderQuotaSnapshot]
 
-    init(stored: [ProviderID: ProviderQuotaSnapshot] = [:]) {
+    init(stored: [AccountID: ProviderQuotaSnapshot] = [:]) {
         self.stored = stored
     }
 
-    func load() -> [ProviderID: ProviderQuotaSnapshot] {
+    func load() -> [AccountID: ProviderQuotaSnapshot] {
         lock.withLock { stored }
     }
 
-    func save(_ snapshots: [ProviderID: ProviderQuotaSnapshot]) {
+    func save(_ snapshots: [AccountID: ProviderQuotaSnapshot]) {
         lock.withLock { stored = snapshots }
     }
+}
+
+/// Primary accounts by provider name, so per-account dictionaries read like the old per-provider ones.
+extension AccountID {
+    static var claude: AccountID { .primary(.claude) }
+    static var codex: AccountID { .primary(.codex) }
+    static var antigravity: AccountID { .primary(.antigravity) }
 }

@@ -36,6 +36,13 @@ public enum DateParsing {
 
     /// Extracts `exp` claim from an unverified JWT payload for expiry checks.
     public static func jwtExpiry(from token: String) -> Date? {
+        guard let exp = jwtClaims(from: token)?["exp"] as? Double else { return nil }
+        return Date(timeIntervalSince1970: exp)
+    }
+
+    /// The unverified payload claims of a JWT. Only for reading what a token says about itself (expiry,
+    /// email); never for trusting it.
+    public static func jwtClaims(from token: String) -> [String: Any]? {
         let parts = token.split(separator: ".")
         guard parts.count >= 2 else { return nil }
         var base64 = String(parts[1])
@@ -45,12 +52,7 @@ public enum DateParsing {
         if padding > 0 {
             base64 += String(repeating: "=", count: 4 - padding)
         }
-        guard let data = Data(base64Encoded: base64),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let exp = json["exp"] as? Double
-        else {
-            return nil
-        }
-        return Date(timeIntervalSince1970: exp)
+        guard let data = Data(base64Encoded: base64) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 }

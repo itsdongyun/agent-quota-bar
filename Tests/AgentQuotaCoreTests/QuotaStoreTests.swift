@@ -341,7 +341,7 @@ final class QuotaStoreTests: XCTestCase {
         XCTAssertEqual(box.lock.withLock { box.fetches }, 2)
     }
 
-    func testClaudeSignOutDropsItsData() async {
+    func testRemovingAnAccountDropsItsData() async {
         let claude = StubQuotaProvider(providerID: .claude) {
             ProviderQuotaSnapshot(provider: .claude, windows: [])
         }
@@ -349,9 +349,11 @@ final class QuotaStoreTests: XCTestCase {
         await store.refreshAll()
         XCTAssertNotNil(store.snapshots[.claude])
 
-        store.claudeDidSignOut()
+        store.removeAccount(.claude)
         XCTAssertNil(store.snapshots[.claude])
-        XCTAssertEqual(store.connectionStatuses[.claude], .loginRequired)
+        XCTAssertNil(store.connectionStatuses[.claude])
+        XCTAssertTrue(store.settings.accounts(for: .claude).isEmpty)
+        XCTAssertTrue(store.usageSummaries().allSatisfy { $0.provider != .claude })
     }
 
     func testAnnouncementsAreFetchedTogetherForEnabledProvidersOnlyAndCached() async {
@@ -426,7 +428,7 @@ final class QuotaStoreTests: XCTestCase {
 
         let background = Task { await store.refreshAll() }
         try await Task.sleep(for: .milliseconds(50))
-        store.claudeDidSignIn()
+        store.accountDidSignIn(.claude, email: nil)
         await background.value
         try await Task.sleep(for: .milliseconds(100))
 
@@ -461,7 +463,7 @@ final class QuotaStoreTests: XCTestCase {
             snapshotStore: InMemorySnapshotStore(stored: [.claude: oldAccount])
         )
 
-        store.claudeDidSignIn()
+        store.accountDidSignIn(.claude, email: nil)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(store.snapshots[.claude]?.windows.first?.usedPercent, 10)
         XCTAssertNil(store.detectedResets[.claude])

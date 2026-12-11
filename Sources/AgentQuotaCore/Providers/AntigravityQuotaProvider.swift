@@ -1,26 +1,67 @@
 import Foundation
 
 /// Fetches Antigravity usage via `agy -p "/usage" --output-format json` (zero LLM tokens consumed).
+///
+/// `agy` keeps its login under `HOME`. The primary account runs it with the user's own home; an app-managed
+/// account (`managedHome`) runs it with `HOME` set to the account's own folder, so each account's login,
+/// and the token refreshes `agy` does on its own, stay apart from the user's CLI.
 public actor AntigravityQuotaProvider: QuotaProvider {
     public nonisolated let providerID: ProviderID = .antigravity
 
     private let subprocess: SubprocessRunning
     private let environment: [String: String]
+    private let managedHome: URL?
     private var inFlightTask: Task<ProviderQuotaSnapshot, Error>?
 
     public init(
         subprocess: SubprocessRunning = SystemSubprocessRunner.shared,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        managedHome: URL? = nil
     ) {
         self.subprocess = subprocess
         self.environment = environment
+        self.managedHome = managedHome
     }
 
     public func checkConnectionStatus() async -> ProviderConnectionStatus {
-        guard subprocess.resolveBinary("agy", environment: environment) != nil else {
+        guard let binary = subprocess.resolveBinary("agy", environment: environment) else {
             return .notInstalled
         }
-        return .connected
+        guard let managedHome else { return .connected }
+        guard FileManager.default.fileExists(atPath: managedHome.path) else {
+            return .loginRequired
+        }
+        // The folder can outlive its login (agy drops an expired token), so ask agy itself. It exits
+        // non-zero with "not signed in" when there is no login. A run that fails to finish says nothing
+        // about the login, so it keeps the folder-based answer.
+        do {
+            let status = try await subprocess.run(
+                binary: binary,
+                arguments: ["login", "--status"],
+                environment: Self.childEnvironment(environment, managedHome: managedHome),
+                currentDirectoryURL: managedHome,
+                timeout: 30
+            )
+            return status.exitCode == 0 ? .connected : .loginRequired
+        } catch {
+            AppLogger.provider.warning("Antigravity login status check failed: \(error.localizedDescription, privacy: .public)")
+            return .connected
+        }
+    }
+
+    /// The environment `agy` runs with for this account. The binary is resolved with the real environment
+    /// first, since user-local install paths depend on the real home.
+    ///
+    /// On macOS `agy` keeps its token in one fixed Keychain item and only a marker file under `HOME`, so
+    /// `HOME` alone does not separate logins: a managed account's sign-in would overwrite the user's own.
+    /// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` makes it keep the token in a file under `HOME` instead.
+    public static func childEnvironment(_ environment: [String: String], managedHome: URL?) -> [String: String] {
+        var childEnv = SystemSubprocessRunner.augmentedEnvironment(environment)
+        if let managedHome {
+            childEnv["HOME"] = managedHome.path
+            childEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "true"
+        }
+        return childEnv
     }
 
     public func fetchUsage() async throws -> ProviderQuotaSnapshot {
@@ -40,6 +81,9 @@ public actor AntigravityQuotaProvider: QuotaProvider {
         guard let binary = subprocess.resolveBinary("agy", environment: environment) else {
             throw QuotaProviderError.notInstalled
         }
+        if let managedHome, !FileManager.default.fileExists(atPath: managedHome.path) {
+            throw QuotaProviderError.loginRequired
+        }
 
         // Isolate cwd and stub browser launchers so `agy` never opens a browser window on auth errors.
         let tempDir = FileManager.default.temporaryDirectory
@@ -51,7 +95,7 @@ public actor AntigravityQuotaProvider: QuotaProvider {
         )
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        var childEnv = SystemSubprocessRunner.augmentedEnvironment(environment)
+        var childEnv = Self.childEnvironment(environment, managedHome: managedHome)
         for cmd in ["open", "xdg-open"] {
             let stubURL = tempDir.appendingPathComponent(cmd)
             FileManager.default.createFile(

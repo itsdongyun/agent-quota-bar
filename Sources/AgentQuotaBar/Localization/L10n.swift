@@ -13,8 +13,10 @@ enum L10n {
         return String(format: template, locale: Locale.current, arguments: args)
     }
 
-    /// Claude signs in inside the app rather than through a CLI, so its login states read differently.
-    static func statusText(_ status: ProviderConnectionStatus, provider: ProviderID? = nil, now: Date = Date()) -> String {
+    /// Accounts the app signs in itself (every Claude account, every added CLI account) are fixed from
+    /// Settings, not by running the CLI, so their login states read differently.
+    static func statusText(_ status: ProviderConnectionStatus, account: AccountID? = nil, now: Date = Date()) -> String {
+        let appManaged = account.map { $0.provider == .claude || !$0.isPrimary } ?? false
         switch status {
         case .unknown:
             return string("status.unknown")
@@ -23,9 +25,9 @@ enum L10n {
         case .notInstalled:
             return string("status.not_installed")
         case .loginRequired:
-            return string(provider == .claude ? "status.login_required.claude" : "status.login_required")
+            return string(appManaged ? "status.login_required.app" : "status.login_required")
         case .sessionExpired:
-            return string(provider == .claude ? "status.session_expired.claude" : "status.session_expired")
+            return string(appManaged ? "status.session_expired.app" : "status.session_expired")
         case .keychainDenied:
             return string("status.keychain_denied")
         case let .rateLimited(retryAfter):
@@ -36,6 +38,17 @@ enum L10n {
         case let .error(detail):
             return format("status.error_detail", errorDetailText(detail))
         }
+    }
+
+    /// Name of an account in lists: its nickname or email, the CLI login on this Mac, or "Account N".
+    static func accountTitle(_ account: ProviderAccount, position: Int) -> String {
+        if let label = account.displayLabel {
+            return label
+        }
+        if account.credentialSource == .systemCLI {
+            return string("settings.account.system_cli")
+        }
+        return format("settings.account.numbered", position)
     }
 
     static func errorDetailText(_ detail: ProviderErrorDetail) -> String {

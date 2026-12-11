@@ -19,18 +19,26 @@ public enum PaceLevel: Int, Comparable, Sendable {
     }
 }
 
-/// One provider's representative short and weekly windows for the popover and menu bar.
+/// One account's representative short and weekly windows for the popover and menu bar.
 public struct ProviderUsageSummary: Identifiable, Equatable, Sendable {
-    public let provider: ProviderID
+    public let account: AccountID
+    /// The account's nickname or email, for telling accounts of one provider apart.
+    public let accountLabel: String?
     public let short: QuotaWindow?
     public let weekly: QuotaWindow?
 
-    public var id: ProviderID { provider }
+    public var id: AccountID { account }
+    public var provider: ProviderID { account.provider }
 
-    public init(provider: ProviderID, short: QuotaWindow?, weekly: QuotaWindow?) {
-        self.provider = provider
+    public init(account: AccountID, accountLabel: String? = nil, short: QuotaWindow?, weekly: QuotaWindow?) {
+        self.account = account
+        self.accountLabel = accountLabel
         self.short = short
         self.weekly = weekly
+    }
+
+    public init(provider: ProviderID, short: QuotaWindow?, weekly: QuotaWindow?) {
+        self.init(account: .primary(provider), short: short, weekly: weekly)
     }
 
     public func window(for slot: UsageSlot) -> QuotaWindow? {
@@ -70,6 +78,11 @@ public enum UsageSummaryMath {
     /// model-scoped, prefers the primary Gemini group over secondary model groups (such as
     /// Claude/GPT or Argon) before falling back to the most used model-specific window.
     public static func summary(for provider: ProviderID, windows: [QuotaWindow]) -> ProviderUsageSummary {
+        summary(for: .primary(provider), accountLabel: nil, windows: windows)
+    }
+
+    public static func summary(for account: AccountID, accountLabel: String?, windows: [QuotaWindow]) -> ProviderUsageSummary {
+        let provider = account.provider
         func pick(_ target: UsageSlot) -> QuotaWindow? {
             let candidates = windows.filter { slot(for: $0) == target }
             if let primary = candidates.first(where: { $0.category != .modelSpecific }) {
@@ -82,7 +95,48 @@ public enum UsageSummaryMath {
             }
             return candidates.max { $0.usedPercent < $1.usedPercent }
         }
-        return ProviderUsageSummary(provider: provider, short: pick(.short), weekly: pick(.weekly))
+        return ProviderUsageSummary(account: account, accountLabel: accountLabel, short: pick(.short), weekly: pick(.weekly))
+    }
+
+    /// Each shown account's position among its provider's shown accounts (`0` for the first). The views
+    /// color an account by it, so the popover and the menu bar give one account the same shade.
+    public static func accountIndices(_ summaries: [ProviderUsageSummary]) -> [AccountID: Int] {
+        var next: [ProviderID: Int] = [:]
+        var indices: [AccountID: Int] = [:]
+        for summary in summaries {
+            indices[summary.account] = next[summary.provider, default: 0]
+            next[summary.provider, default: 0] += 1
+        }
+        return indices
+    }
+
+    /// The short-term usage of one account, for a menu bar ring.
+    public struct AccountShortUsage: Equatable, Sendable {
+        public let account: AccountID
+        /// Position among the provider's shown accounts, as in `accountIndices`.
+        public let index: Int
+        public let usedPercent: Double
+    }
+
+    /// The short-term (5-hour or daily) usage of every account, grouped by provider in display order and
+    /// most used first. A provider without a short window still gets an entry, with no usages.
+    public static func shortUsageByProvider(
+        _ summaries: [ProviderUsageSummary]
+    ) -> [(provider: ProviderID, usages: [AccountShortUsage])] {
+        let indices = accountIndices(summaries)
+        return ProviderID.allCases.compactMap { provider in
+            let shown = summaries.filter { $0.provider == provider }
+            guard !shown.isEmpty else { return nil }
+            let usages = shown.compactMap { summary -> AccountShortUsage? in
+                guard let window = summary.short else { return nil }
+                return AccountShortUsage(
+                    account: summary.account,
+                    index: indices[summary.account] ?? 0,
+                    usedPercent: window.usedPercent
+                )
+            }
+            return (provider, usages.sorted { $0.usedPercent > $1.usedPercent })
+        }
     }
 
     private static func isPrimaryAntigravityWindow(_ window: QuotaWindow) -> Bool {

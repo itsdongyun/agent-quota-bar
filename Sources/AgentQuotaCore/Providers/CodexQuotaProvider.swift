@@ -1,6 +1,10 @@
 import Foundation
 
-/// Reads Codex CLI's `~/.codex/auth.json` and queries ChatGPT's wham usage endpoint.
+/// Reads a Codex `auth.json` and queries ChatGPT's wham usage endpoint.
+///
+/// The primary account reads the CLI's own `~/.codex/auth.json` (or `CODEX_HOME`) and never refreshes it.
+/// An app-managed account (`managedHome`) reads the `auth.json` in its own folder and refreshes its tokens
+/// itself, since no CLI uses that folder (see `CodexAuthFile`).
 public actor CodexQuotaProvider: QuotaProvider {
     public nonisolated let providerID: ProviderID = .codex
 
@@ -24,6 +28,10 @@ public actor CodexQuotaProvider: QuotaProvider {
     private let subprocess: SubprocessRunning
     private let credentialReader: CredentialReader
     private let environment: [String: String]
+    /// Set for an app-managed account: its `auth.json`, which the app may rewrite with refreshed tokens.
+    private let managedAuthFileURL: URL?
+    private let oauthClient: CodexOAuthClient
+    private let nowProvider: @Sendable () -> Date
     private var inFlightUsageTask: Task<ProviderQuotaSnapshot, Error>?
 
     public init(
@@ -31,17 +39,35 @@ public actor CodexQuotaProvider: QuotaProvider {
         subprocess: SubprocessRunning = SystemSubprocessRunner.shared,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        credentialReader: CredentialReader? = nil
+        managedHome: URL? = nil,
+        credentialReader: CredentialReader? = nil,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
     ) {
         self.transport = transport
         self.subprocess = subprocess
         self.environment = environment
-        self.credentialReader = credentialReader ?? {
-            Self.defaultReadCredentials(homeDirectory: homeDirectory, environment: environment)
+        self.oauthClient = CodexOAuthClient(transport: transport)
+        self.nowProvider = nowProvider
+        let managedAuthFileURL = managedHome.map(CodexAuthFile.url(in:))
+        self.managedAuthFileURL = managedAuthFileURL
+        if let credentialReader {
+            self.credentialReader = credentialReader
+        } else if let managedAuthFileURL {
+            self.credentialReader = { CodexAuthFile.readCredentials(at: managedAuthFileURL) }
+        } else {
+            self.credentialReader = {
+                Self.defaultReadCredentials(homeDirectory: homeDirectory, environment: environment)
+            }
         }
     }
 
+    private var isManaged: Bool { managedAuthFileURL != nil }
+
     public func checkConnectionStatus() async -> ProviderConnectionStatus {
+        if isManaged {
+            // The app renews an expired token on the next fetch.
+            return credentialReader() == nil ? .loginRequired : .connected
+        }
         if let credentials = credentialReader() {
             if let expiry = DateParsing.jwtExpiry(from: credentials.accessToken), expiry <= Date() {
                 return .sessionExpired
@@ -67,6 +93,9 @@ public actor CodexQuotaProvider: QuotaProvider {
     }
 
     private func performFetchUsage() async throws -> ProviderQuotaSnapshot {
+        if isManaged {
+            return try await performManagedFetchUsage()
+        }
         guard let credentials = credentialReader() else {
             if subprocess.resolveBinary("codex", environment: environment) == nil {
                 throw QuotaProviderError.notInstalled
@@ -89,6 +118,68 @@ public actor CodexQuotaProvider: QuotaProvider {
             throw QuotaProviderError.sessionExpired
         }
         return try Self.parseUsageResponse(response)
+    }
+
+    /// An app-managed account: renews its own tokens, so an expired or rejected token is refreshed once
+    /// instead of reported. `fetchUsage` runs one fetch at a time, so a refresh token is never used twice.
+    private func performManagedFetchUsage() async throws -> ProviderQuotaSnapshot {
+        guard var credentials = credentialReader() else {
+            throw QuotaProviderError.loginRequired
+        }
+        if let expiry = DateParsing.jwtExpiry(from: credentials.accessToken),
+           expiry <= nowProvider().addingTimeInterval(Self.refreshMargin)
+        {
+            credentials = try await refreshedManagedCredentials(from: credentials)
+        }
+
+        var response = try await requestUsage(credentials: credentials)
+        if response.statusCode == 401 {
+            credentials = try await refreshedManagedCredentials(from: credentials)
+            response = try await requestUsage(credentials: credentials)
+            if response.statusCode == 401 {
+                throw QuotaProviderError.loginRequired
+            }
+        }
+        return try Self.parseUsageResponse(response, now: nowProvider())
+    }
+
+    /// Refresh this long before expiry so a request never goes out with a token about to lapse.
+    static let refreshMargin: TimeInterval = 5 * 60
+
+    private func refreshedManagedCredentials(from current: Credentials) async throws -> Credentials {
+        guard let managedAuthFileURL, let refreshToken = current.refreshToken, !refreshToken.isEmpty else {
+            throw QuotaProviderError.loginRequired
+        }
+        let refreshed: CodexOAuthClient.RefreshedTokens
+        do {
+            refreshed = try await oauthClient.refresh(refreshToken: refreshToken)
+        } catch QuotaProviderError.loginRequired {
+            // Signed in again while the request ran: use the new login instead of reporting the old one dead.
+            if let latest = credentialReader(), latest.refreshToken != current.refreshToken {
+                return latest
+            }
+            AppLogger.provider.warning("Managed Codex refresh token is no longer valid; sign-in required")
+            throw QuotaProviderError.loginRequired
+        }
+
+        // Signed in again while the request ran: keep the new login rather than overwrite it with the old one's
+        // renewed tokens.
+        if let latest = credentialReader(), latest.refreshToken != current.refreshToken {
+            return latest
+        }
+
+        do {
+            try CodexAuthFile.writeRefreshedTokens(refreshed, at: managedAuthFileURL, now: nowProvider())
+        } catch {
+            // Removed meanwhile (the account was deleted): do not bring the file back.
+            AppLogger.provider.error("Managed Codex renewed tokens could not be saved")
+            throw QuotaProviderError.loginRequired
+        }
+        return Credentials(
+            accessToken: refreshed.accessToken,
+            refreshToken: refreshed.refreshToken ?? refreshToken,
+            accountID: current.accountID
+        )
     }
 
     // MARK: - Usage Response Parsing (internal for unit testing)

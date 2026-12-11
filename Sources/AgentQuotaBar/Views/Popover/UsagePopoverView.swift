@@ -8,11 +8,14 @@ struct UsagePopoverView: View {
     let chartLayout: PopoverChartLayout
     let resetLayout: PopoverResetLayout
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let now = context.date
             let summaries = store.usageSummaries()
+            let accountTitles = Self.accountTitles(for: summaries, settings: store.settings)
+            let accountColors = Self.accountColors(for: summaries, colorScheme: colorScheme)
 
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
                 headerBar(now: now)
@@ -24,12 +27,20 @@ struct UsagePopoverView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, DesignTokens.Spacing.lg)
                 } else {
-                    UsageChartCardView(summaries: summaries, layout: chartLayout, now: now)
+                    UsageChartCardView(
+                        summaries: summaries,
+                        accountTitles: accountTitles,
+                        accountColors: accountColors,
+                        layout: chartLayout,
+                        now: now
+                    )
 
                     UsageResetView(
                         summaries: summaries,
+                        accountTitles: accountTitles,
+                        accountColors: accountColors,
                         statuses: store.connectionStatuses,
-                        loadingProviders: store.refreshingProviders,
+                        loadingAccounts: store.refreshingAccounts,
                         layout: resetLayout,
                         now: now
                     )
@@ -40,6 +51,41 @@ struct UsagePopoverView: View {
             .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { store.popoverDidOpen() }
+    }
+
+    /// How much of an account's nickname or email the popover shows: enough to tell accounts apart in
+    /// its narrow rows.
+    static let accountNamePrefixLength = 5
+
+    /// Names that tell apart the accounts of a provider with more than one shown; single accounts get none
+    /// and are labeled by the provider alone. A nickname or email is cut to its first characters.
+    /// The CLI's own login, with neither known, is just "Mac".
+    static func accountTitles(for summaries: [ProviderUsageSummary], settings: QuotaSettings) -> [AccountID: String] {
+        var titles: [AccountID: String] = [:]
+        for provider in ProviderID.allCases {
+            let shown = summaries.filter { $0.provider == provider }
+            guard shown.count > 1 else { continue }
+            let accounts = settings.accounts(for: provider)
+            for summary in shown {
+                guard let index = accounts.firstIndex(where: { $0.id == summary.account }) else { continue }
+                let account = accounts[index]
+                if let label = account.displayLabel {
+                    titles[summary.account] = String(label.prefix(accountNamePrefixLength))
+                } else if account.credentialSource == .systemCLI {
+                    titles[summary.account] = L10n.string("popover.account.system_cli")
+                } else {
+                    titles[summary.account] = L10n.accountTitle(account, position: index + 1)
+                }
+            }
+        }
+        return titles
+    }
+
+    /// Every shown account's color: the provider color, or a shade of it for a provider's later accounts.
+    static func accountColors(for summaries: [ProviderUsageSummary], colorScheme: ColorScheme) -> [AccountID: Color] {
+        UsageSummaryMath.accountIndices(summaries).reduce(into: [:]) { colors, entry in
+            colors[entry.key] = DesignTokens.Colors.account(entry.key.provider, index: entry.value, colorScheme: colorScheme)
+        }
     }
 
     // MARK: - Header
@@ -106,7 +152,7 @@ struct UsagePopoverView: View {
             ForEach(ProviderID.allCases) { provider in
                 if store.settings.preferences(for: provider).isEnabled {
                     // A reset seen in our own usage data is the same event a tracker reports later, and more certain.
-                    if let detected = store.detectedResets[provider], detected.isActive(at: now) {
+                    if let detected = activeDetectedReset(for: provider, now: now) {
                         detectedResetBadge(detected)
                     } else if let announcement = store.resetAnnouncements[provider], announcement.isActive(at: now) {
                         resetAnnouncementBadge(announcement, now: now)
@@ -114,6 +160,15 @@ struct UsagePopoverView: View {
                 }
             }
         }
+    }
+
+    /// The most recent early reset seen in any of the provider's monitored accounts.
+    private func activeDetectedReset(for provider: ProviderID, now: Date) -> DetectedReset? {
+        store.settings.accounts(for: provider)
+            .filter(\.isEnabled)
+            .compactMap { store.detectedResets[$0.id] }
+            .filter { $0.isActive(at: now) }
+            .max { $0.detectedAt < $1.detectedAt }
     }
 
     @ViewBuilder
