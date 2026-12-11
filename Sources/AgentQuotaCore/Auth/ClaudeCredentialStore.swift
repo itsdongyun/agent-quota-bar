@@ -23,17 +23,36 @@ public protocol ClaudeCredentialStoring: Sendable {
     func delete()
 }
 
-/// Keeps the login in an app-owned Keychain item and caches it in memory, so polling reads the Keychain once.
+/// Keeps each Claude account's login in its own app-owned Keychain item (`kSecAttrAccount` = the account key)
+/// and caches it in memory, so polling reads the Keychain once.
 public final class KeychainClaudeCredentialStore: ClaudeCredentialStoring, @unchecked Sendable {
-    public static let shared = KeychainClaudeCredentialStore()
+    public static let defaultService = "com.agentquotabar.app.claude-oauth"
+
+    private static let registryLock = NSLock()
+    nonisolated(unsafe) private static var registry: [String: KeychainClaudeCredentialStore] = [:]
+
+    /// The one store of an account. The provider and the sign-in flow must share it: a token the provider
+    /// rotates is cached here before the Keychain write, and a second instance would not see it.
+    public static func forAccount(_ key: String) -> KeychainClaudeCredentialStore {
+        registryLock.withLock {
+            if let existing = registry[key] { return existing }
+            let store = KeychainClaudeCredentialStore(account: key)
+            registry[key] = store
+            return store
+        }
+    }
+
+    /// The primary account's item, the single login of versions before multi-account support.
+    public static var shared: KeychainClaudeCredentialStore { forAccount(AccountID.primaryKey) }
 
     private let service: String
-    private let account = "default"
+    private let account: String
     private let lock = NSLock()
     private var cache: ClaudeCredentials??
 
-    public init(service: String = "com.agentquotabar.app.claude-oauth") {
+    public init(service: String = KeychainClaudeCredentialStore.defaultService, account: String = AccountID.primaryKey) {
         self.service = service
+        self.account = account
     }
 
     public func load() throws -> ClaudeCredentials? {

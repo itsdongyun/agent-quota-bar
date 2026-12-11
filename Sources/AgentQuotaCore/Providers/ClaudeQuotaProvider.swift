@@ -1,6 +1,6 @@
 import Foundation
 
-/// Fetches Claude usage with the app's own OAuth login (see `ClaudeLoginCoordinator`), refreshing its own tokens.
+/// Fetches Claude usage with the app's own OAuth login (see `AccountLoginCoordinator`), refreshing its own tokens.
 /// The Claude Code CLI's credentials are never read or touched.
 public actor ClaudeQuotaProvider: QuotaProvider {
     public nonisolated let providerID: ProviderID = .claude

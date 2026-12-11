@@ -20,12 +20,22 @@ enum MenuBarStyle: String, CaseIterable, Identifiable {
 
 /// One provider ring in the menu bar: progress of its short-term (5-hour or daily) window.
 struct MenuBarRing: Identifiable {
+    /// One account's arc. `accountIndex` picks its shade of the provider color, as in the popover.
+    struct Arc {
+        /// Used fraction `0...1`.
+        let fraction: Double
+        let accountIndex: Int
+    }
+
     let provider: ProviderID
-    /// Used fraction `0...1`; `nil` draws only the track (no data yet).
-    let fraction: Double?
-    let color: Color
+    /// Most used first, so each later (smaller) arc is drawn over the earlier ones and both stay visible.
+    /// Empty draws only the track (no data yet).
+    let arcs: [Arc]
 
     var id: ProviderID { provider }
+
+    /// The number inside the ring: the account with the most room left.
+    var labelFraction: Double? { arcs.last?.fraction }
 }
 
 /// Menu bar label: one usage ring per enabled provider, always in the provider's color, with no background.
@@ -59,6 +69,7 @@ struct MenuBarIconView: View {
 private struct MenuBarRingsView: View {
     let rings: [MenuBarRing]
     let showsPercent: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     private var ringSize: CGFloat {
         showsPercent ? DesignTokens.Layout.menuBarLabeledRingSize : DesignTokens.Layout.menuBarRingSize
@@ -74,15 +85,16 @@ private struct MenuBarRingsView: View {
                 ZStack {
                     Circle()
                         .stroke(DesignTokens.Colors.menuBarRingTrack, lineWidth: ringWidth)
-                    if let fraction = ring.fraction {
+                    ForEach(Array(ring.arcs.enumerated()), id: \.offset) { _, arc in
                         Circle()
-                            .trim(from: 0, to: max(0, min(1, fraction)))
+                            .trim(from: 0, to: max(0, min(1, arc.fraction)))
                             .stroke(
-                                ring.color,
+                                DesignTokens.Colors.account(ring.provider, index: arc.accountIndex, colorScheme: colorScheme),
                                 style: StrokeStyle(lineWidth: ringWidth, lineCap: .round)
                             )
                             .rotationEffect(.degrees(-90))
-
+                    }
+                    if let fraction = ring.labelFraction {
                         if showsPercent {
                             Text("\(Int((max(0, min(1, fraction)) * 100).rounded()))")
                                 .font(.system(size: DesignTokens.Typography.menuBarRingLabelSize, weight: .bold, design: .rounded).monospacedDigit())

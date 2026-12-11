@@ -19,6 +19,22 @@ enum DesignTokens {
             }
         }
 
+        /// How far each later account of a provider moves from the provider color, as a blend fraction.
+        /// Positive moves toward the text color (lighter on dark), negative toward the background.
+        static let accountShadeSteps: [CGFloat] = [0.45, -0.35, 0.7]
+
+        /// The color of a provider's account at `index` among its shown accounts: the first keeps the
+        /// provider color, later ones are shades of it, so they still read as that provider.
+        static func account(_ id: ProviderID, index: Int, colorScheme: ColorScheme) -> Color {
+            guard index > 0, let base = NSColor(provider(id)).usingColorSpace(.sRGB) else {
+                return provider(id)
+            }
+            let step = accountShadeSteps[(index - 1) % accountShadeSteps.count]
+            let towardText = step > 0
+            let target: NSColor = (colorScheme == .dark) == towardText ? .white : .black
+            return Color(nsColor: base.blended(withFraction: abs(step), of: target) ?? base)
+        }
+
         // Semantic status colors
         static let statusHealthy = Color.green
         static let statusWarning = dynamic(
@@ -34,6 +50,8 @@ enum DesignTokens {
         static let shadowColor = Color.black.opacity(0.12)
         static let settingsTabSelectedBackground = Color.primary.opacity(0.08)
         static let settingsTabSelectedBorder = Color.primary.opacity(0.14)
+        static let dropTargetBackground = Color.accentColor.opacity(0.14)
+        static let hoverCardBackground = Color(nsColor: .windowBackgroundColor)
 
         static func resetBadgeBackground(_ id: ProviderID) -> Color {
             provider(id).opacity(0.14)
@@ -99,7 +117,7 @@ enum DesignTokens {
     }
 
     enum Layout {
-        static let popoverWidth: CGFloat = 440
+        static let popoverWidth: CGFloat = 520
         static let settingsWidth: CGFloat = 480
         static let settingsMinHeight: CGFloat = 400
         static let settingsTabIconSize: CGFloat = 16
@@ -108,7 +126,7 @@ enum DesignTokens {
 
         static let headerButtonSize: CGFloat = 26
 
-        static let chartAspectRatio: CGFloat = 16.0 / 9.0
+        static let chartAspectRatio: CGFloat = 4.0 / 3.0
         static let chartGridDivisions: Int = 4
         static let chartLabelHeight: CGFloat = 12
         static let chartLabelGap: CGFloat = 3
@@ -118,6 +136,8 @@ enum DesignTokens {
         static let resetProviderIconSize: CGFloat = 14
         static let resetMarkerSize: CGFloat = 8
         static let resetListTimeWidth: CGFloat = 60
+        /// The account's color dot in the reset hover card.
+        static let hoverCardDotSize: CGFloat = 6
 
         static let menuBarRingSize: CGFloat = 13
         /// Larger ring used when the percentage is drawn inside it.

@@ -1,24 +1,26 @@
 import Foundation
 import Observation
 
-/// Central state store coordinating quota fetches, per-provider smart polling, backoff, and user limit filtering.
+/// Central state store coordinating quota fetches, per-account smart polling, backoff, and user limit filtering.
+///
+/// Every provider can have several accounts (`QuotaSettings.accounts`). Usage, status, polling, and backoff
+/// are kept per account; reset announcements and limit filters stay per provider.
 @MainActor
 @Observable
 public final class QuotaStore {
-    public private(set) var snapshots: [ProviderID: ProviderQuotaSnapshot] = [:]
-    public private(set) var connectionStatuses: [ProviderID: ProviderConnectionStatus] = Dictionary(
-        uniqueKeysWithValues: ProviderID.allCases.map { ($0, .unknown) }
-    )
+    public private(set) var snapshots: [AccountID: ProviderQuotaSnapshot] = [:]
+    /// Accounts not checked yet have no entry; read with `status(of:)`.
+    public private(set) var connectionStatuses: [AccountID: ProviderConnectionStatus] = [:]
     public private(set) var resetAnnouncements: [ProviderID: ResetAnnouncement] = [:]
     /// Early resets seen in the app's own usage data (see `DetectedReset`).
-    public private(set) var detectedResets: [ProviderID: DetectedReset] = [:]
+    public private(set) var detectedResets: [AccountID: DetectedReset] = [:]
     public private(set) var isRefreshing = false
-    public private(set) var refreshingProviders: Set<ProviderID> = []
+    public private(set) var refreshingAccounts: Set<AccountID> = []
     public private(set) var lastUpdatedAt: Date?
-    /// Smart polling level of each provider.
-    public private(set) var refreshStates: [ProviderID: SmartRefreshState] = [:]
-    /// Failure backoff of each provider's automatic fetches.
-    public private(set) var backoffStates: [ProviderID: FetchBackoffState] = [:]
+    /// Smart polling level of each account.
+    public private(set) var refreshStates: [AccountID: SmartRefreshState] = [:]
+    /// Failure backoff of each account's automatic fetches.
+    public private(set) var backoffStates: [AccountID: FetchBackoffState] = [:]
 
     public var settings: QuotaSettings {
         didSet { settingsStore.save(settings) }
@@ -31,40 +33,49 @@ public final class QuotaStore {
     /// button is pressed, and Antigravity's CLI takes seconds per run.
     static let popoverRefreshMinimumInterval: TimeInterval = 60
 
-    private let providers: [ProviderID: any QuotaProvider]
+    private let makeProvider: (AccountID) -> (any QuotaProvider)?
+    private var providerCache: [AccountID: any QuotaProvider] = [:]
     private let announcementService: ResetAnnouncementService
     private let settingsStore: QuotaSettingsStoring
     private let snapshotStore: QuotaSnapshotStoring
     private var isStarted = false
-    private var scheduledTasks: [ProviderID: Task<Void, Never>] = [:]
+    private var scheduledTasks: [AccountID: Task<Void, Never>] = [:]
     private var announcementTask: Task<Void, Never>?
     private var refreshAllTask: Task<Void, Never>?
-    private var inFlightProviderTasks: [ProviderID: Task<Bool, Never>] = [:]
-    /// Bumped when a provider's login or enabled state changes, so a fetch that started before the change
+    private var inFlightProviderTasks: [AccountID: Task<Bool, Never>] = [:]
+    /// Bumped when an account's login or enabled state changes, so a fetch that started before the change
     /// is neither reused nor allowed to write its stale result.
-    private var sessionGenerations: [ProviderID: Int] = [:]
-    private var inFlightGenerations: [ProviderID: Int] = [:]
-    private var lastRequestAt: [ProviderID: Date] = [:]
+    private var sessionGenerations: [AccountID: Int] = [:]
+    private var inFlightGenerations: [AccountID: Int] = [:]
+    private var lastRequestAt: [AccountID: Date] = [:]
     private var lastUserRefreshAt: Date?
     private var appNapActivity: NSObjectProtocol?
 
+    /// - Parameters:
+    ///   - providers: adapters for the primary accounts only (tests). Ignored when `makeProvider` is given.
+    ///   - makeProvider: builds the adapter of any account; defaults to `QuotaProviderFactory`.
     public init(
         providers: [any QuotaProvider]? = nil,
+        makeProvider: ((AccountID) -> (any QuotaProvider)?)? = nil,
         announcementService: ResetAnnouncementService = ResetAnnouncementService(),
         settingsStore: QuotaSettingsStoring = UserDefaultsQuotaSettingsStore(),
         snapshotStore: QuotaSnapshotStoring = FileQuotaSnapshotStore()
     ) {
-        let resolvedProviders = providers ?? [
-            ClaudeQuotaProvider(),
-            CodexQuotaProvider(),
-            AntigravityQuotaProvider(),
-        ]
-        self.providers = Dictionary(uniqueKeysWithValues: resolvedProviders.map { ($0.providerID, $0) })
+        if let makeProvider {
+            self.makeProvider = makeProvider
+        } else if let providers {
+            let byProvider = Dictionary(providers.map { ($0.providerID, $0) }, uniquingKeysWith: { first, _ in first })
+            self.makeProvider = { $0.isPrimary ? byProvider[$0.provider] : nil }
+        } else {
+            self.makeProvider = { QuotaProviderFactory.make($0) }
+        }
         self.announcementService = announcementService
         self.settingsStore = settingsStore
         self.snapshotStore = snapshotStore
         self.settings = settingsStore.load()
-        let cachedSnapshots = snapshotStore.load()
+        let accountIDs = Set(settings.accounts.map(\.id))
+        // Snapshots of accounts removed while the app was not running are dropped.
+        let cachedSnapshots = snapshotStore.load().filter { accountIDs.contains($0.key) }
         self.snapshots = cachedSnapshots
         self.lastUpdatedAt = cachedSnapshots.values.map(\.fetchedAt).max()
     }
@@ -122,111 +133,190 @@ public final class QuotaStore {
         await task.value
     }
 
-    /// The refresh button: ignores backoff and returns every provider to one-minute polling.
+    /// The refresh button: ignores backoff and returns every account to one-minute polling.
     public func userRefresh() async {
         let now = Date()
         if let lastUserRefreshAt, now.timeIntervalSince(lastUserRefreshAt) < Self.userRefreshMinimumInterval {
             return
         }
         lastUserRefreshAt = now
-        for providerID in enabledProviderIDs {
-            refreshStates[providerID, default: SmartRefreshState()].activate()
+        for accountID in activeAccountIDs {
+            refreshStates[accountID, default: SmartRefreshState()].activate()
         }
-        // Force: a pass already running (wake, start) may have skipped providers that are backing off.
+        // Force: a pass already running (wake, start) may have skipped accounts that are backing off.
         await refreshAll(force: true, bypassBackoff: true)
     }
 
-    /// Opening the popover means the user is looking: poll every minute again, and fetch providers whose data
+    /// Opening the popover means the user is looking: poll every minute again, and fetch accounts whose data
     /// is older than the minimum interval, ignoring backoff like any user action.
     public func popoverDidOpen() {
         let now = Date()
-        var stale: [ProviderID] = []
-        for providerID in enabledProviderIDs {
-            refreshStates[providerID, default: SmartRefreshState()].activate()
-            if let last = lastRequestAt[providerID], now.timeIntervalSince(last) < Self.popoverRefreshMinimumInterval {
-                scheduleNextRefresh(for: providerID)
+        var stale: [AccountID] = []
+        for accountID in activeAccountIDs {
+            refreshStates[accountID, default: SmartRefreshState()].activate()
+            if let last = lastRequestAt[accountID], now.timeIntervalSince(last) < Self.popoverRefreshMinimumInterval {
+                scheduleNextRefresh(for: accountID)
             } else {
-                stale.append(providerID)
+                stale.append(accountID)
             }
         }
         guard !stale.isEmpty else { return }
         Task { [weak self] in
-            await self?.refreshProviders(stale, bypassBackoff: true)
+            await self?.refreshAccounts(stale, bypassBackoff: true)
         }
     }
 
     /// After the Mac wakes, timers that were due during sleep fire at once; refresh now within backoff.
     public func handleSystemWake() {
-        AppLogger.store.info("System woke; refreshing providers")
+        AppLogger.store.info("System woke; refreshing accounts")
         Task { [weak self] in
             await self?.refreshAll()
         }
     }
 
-    /// The app's own Claude login changed: start over with a clean schedule and fetch right away.
-    public func claudeDidSignIn() {
-        sessionGenerations[.claude, default: 0] += 1
-        // Usage of a previous login (maybe another account) must not be compared with the new one.
-        snapshots.removeValue(forKey: .claude)
-        detectedResets.removeValue(forKey: .claude)
-        snapshotStore.save(snapshots)
-        refreshStates[.claude] = SmartRefreshState()
-        backoffStates[.claude] = .initial
-        connectionStatuses[.claude] = .unknown
-        guard settings.preferences(for: .claude).isEnabled else { return }
+    // MARK: - Accounts
+
+    public func status(of accountID: AccountID) -> ProviderConnectionStatus {
+        connectionStatuses[accountID] ?? .unknown
+    }
+
+    /// An account finished signing in: add it (or replace its email), start over with a clean schedule, and
+    /// fetch right away. Usage of a previous login (maybe another person) is never compared with the new one.
+    /// A sign-in that reports no email clears the old one: the new login may be another person, and a stale
+    /// email would show their name and skew the duplicate check. A later fetch fills it back when it can.
+    public func accountDidSignIn(_ accountID: AccountID, email: String?) {
+        if let index = settings.accounts.firstIndex(where: { $0.id == accountID }) {
+            settings.accounts[index].email = email
+        } else {
+            let insertAt = (settings.accounts.lastIndex { $0.provider == accountID.provider }).map { $0 + 1 }
+                ?? settings.accounts.endIndex
+            settings.accounts.insert(ProviderAccount(id: accountID, email: email), at: insertAt)
+        }
+        resetSession(of: accountID, status: .unknown)
+        guard settings.isActive(accountID) else { return }
         Task { [weak self] in
-            await self?.refreshProviders([.claude], bypassBackoff: true)
+            await self?.refreshAccounts([accountID], bypassBackoff: true)
         }
     }
 
-    /// Drops Claude's data after sign-out so the popover does not keep showing another session's usage.
-    public func claudeDidSignOut() {
-        sessionGenerations[.claude, default: 0] += 1
-        snapshots.removeValue(forKey: .claude)
-        detectedResets.removeValue(forKey: .claude)
+    /// Forgets an account and all its data. The caller deletes its login first (Keychain item or folder).
+    public func removeAccount(_ accountID: AccountID) {
+        settings.accounts.removeAll { $0.id == accountID }
+        resetSession(of: accountID, status: nil)
+        providerCache.removeValue(forKey: accountID)
+        lastRequestAt.removeValue(forKey: accountID)
+    }
+
+    public func setAccountEnabled(_ enabled: Bool, for accountID: AccountID) {
+        guard let index = settings.accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        settings.accounts[index].isEnabled = enabled
+        if !enabled {
+            sessionGenerations[accountID, default: 0] += 1
+            detectedResets.removeValue(forKey: accountID)
+            scheduledTasks.removeValue(forKey: accountID)?.cancel()
+            return
+        }
+        guard settings.isActive(accountID) else { return }
+        refreshStates[accountID] = SmartRefreshState()
+        Task { [weak self] in
+            await self?.refreshAccounts([accountID], bypassBackoff: true)
+        }
+    }
+
+    /// Moves an account into `target`'s place among its provider's accounts: after it when moving down,
+    /// before it when moving up. The order is the one the popover lists and colors the accounts in.
+    public func moveAccount(_ moved: AccountID, onto target: AccountID) {
+        guard moved != target, moved.provider == target.provider else { return }
+        var ordered = settings.accounts(for: moved.provider)
+        guard let from = ordered.firstIndex(where: { $0.id == moved }),
+              let to = ordered.firstIndex(where: { $0.id == target })
+        else {
+            return
+        }
+        ordered.insert(ordered.remove(at: from), at: to)
+        var next = ordered.makeIterator()
+        settings.accounts = settings.accounts.map { $0.provider == moved.provider ? (next.next() ?? $0) : $0 }
+    }
+
+    /// Called on every keystroke, so the text is kept as typed (a trailing space may be the gap before the
+    /// next word); `ProviderAccount.displayLabel` trims it when shown.
+    public func setNickname(_ nickname: String, for accountID: AccountID) {
+        guard let index = settings.accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        let isBlank = nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        settings.accounts[index].nickname = isBlank ? nil : nickname
+    }
+
+    /// True when an earlier account of the same provider is signed in with the same email.
+    public func isDuplicate(_ accountID: AccountID) -> Bool {
+        let accounts = settings.accounts(for: accountID.provider)
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }),
+              let email = accounts[index].normalizedEmail
+        else {
+            return false
+        }
+        return accounts[..<index].contains { $0.normalizedEmail == email }
+    }
+
+    private func resetSession(of accountID: AccountID, status: ProviderConnectionStatus?) {
+        sessionGenerations[accountID, default: 0] += 1
+        scheduledTasks.removeValue(forKey: accountID)?.cancel()
+        snapshots.removeValue(forKey: accountID)
+        detectedResets.removeValue(forKey: accountID)
         snapshotStore.save(snapshots)
-        refreshStates[.claude] = SmartRefreshState()
-        backoffStates[.claude] = .initial
-        connectionStatuses[.claude] = .loginRequired
+        refreshStates[accountID] = SmartRefreshState()
+        backoffStates[accountID] = .initial
+        refreshingAccounts.remove(accountID)
+        connectionStatuses[accountID] = status
+    }
+
+    private var activeAccountIDs: [AccountID] {
+        settings.activeAccounts.map(\.id)
     }
 
     private var enabledProviderIDs: [ProviderID] {
         ProviderID.allCases.filter { settings.preferences(for: $0).isEnabled }
     }
 
-    private func performRefreshAll(bypassBackoff: Bool) async {
-        let enabledProviders = enabledProviderIDs
-        let disabledProviders = ProviderID.allCases.filter { !settings.preferences(for: $0).isEnabled }
+    private func provider(for accountID: AccountID) -> (any QuotaProvider)? {
+        if let cached = providerCache[accountID] { return cached }
+        guard let created = makeProvider(accountID) else { return nil }
+        providerCache[accountID] = created
+        return created
+    }
 
-        for providerID in disabledProviders {
+    private func performRefreshAll(bypassBackoff: Bool) async {
+        let activeAccounts = activeAccountIDs
+        let inactiveAccounts = settings.accounts.map(\.id).filter { !settings.isActive($0) }
+
+        for providerID in ProviderID.allCases where !settings.preferences(for: providerID).isEnabled {
             resetAnnouncements.removeValue(forKey: providerID)
         }
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [weak self] in
-                await self?.refreshProviders(enabledProviders, bypassBackoff: bypassBackoff)
+                await self?.refreshAccounts(activeAccounts, bypassBackoff: bypassBackoff)
             }
             group.addTask { [weak self] in
                 await self?.refreshAnnouncements()
             }
-            for providerID in disabledProviders {
+            for accountID in inactiveAccounts {
                 group.addTask { [weak self] in
-                    await self?.probeDisabledProviderStatus(providerID)
+                    await self?.probeInactiveAccountStatus(accountID)
                 }
             }
         }
 
-        if enabledProviders.isEmpty {
+        if activeAccounts.isEmpty {
             lastUpdatedAt = Date()
         }
     }
 
-    /// Fetches usage for the given providers concurrently.
-    private func refreshProviders(_ providerIDs: [ProviderID], bypassBackoff: Bool) async {
+    /// Fetches usage for the given accounts concurrently.
+    private func refreshAccounts(_ accountIDs: [AccountID], bypassBackoff: Bool) async {
         await withTaskGroup(of: Void.self) { group in
-            for providerID in providerIDs {
+            for accountID in accountIDs {
                 group.addTask { [weak self] in
-                    _ = await self?.refreshProviderIfAllowed(providerID, bypassBackoff: bypassBackoff)
+                    _ = await self?.refreshAccountIfAllowed(accountID, bypassBackoff: bypassBackoff)
                 }
             }
         }
@@ -236,26 +326,30 @@ public final class QuotaStore {
     /// existing runtime fetch errors (rate limits, API errors, login/keychain errors) are preserved
     /// instead of being overwritten by lightweight binary/file existence checks.
     public func refreshConnectionStatuses(forceVerify: Bool = false) async {
-        let probed = await withTaskGroup(of: (ProviderID, ProviderConnectionStatus).self) { group in
-            for providerID in ProviderID.allCases {
-                guard let provider = providers[providerID] else { continue }
+        var probes: [(AccountID, any QuotaProvider)] = []
+        for account in settings.accounts {
+            if let provider = provider(for: account.id) {
+                probes.append((account.id, provider))
+            }
+        }
+        let probed = await withTaskGroup(of: (AccountID, ProviderConnectionStatus).self) { group in
+            for (accountID, provider) in probes {
                 group.addTask {
-                    (providerID, await provider.checkConnectionStatus())
+                    (accountID, await provider.checkConnectionStatus())
                 }
             }
-            var results: [(ProviderID, ProviderConnectionStatus)] = []
+            var results: [(AccountID, ProviderConnectionStatus)] = []
             for await item in group {
                 results.append(item)
             }
             return results
         }
 
-        for (providerID, status) in probed {
-            let isEnabled = settings.preferences(for: providerID).isEnabled
-            if !isEnabled {
-                connectionStatuses[providerID] = status
+        for (accountID, status) in probed where settings.account(accountID) != nil {
+            if !settings.isActive(accountID) {
+                connectionStatuses[accountID] = status
             } else {
-                applyPassiveStatusCheck(status, for: providerID)
+                applyPassiveStatusCheck(status, for: accountID)
             }
         }
 
@@ -264,38 +358,48 @@ public final class QuotaStore {
         }
     }
 
-    /// The provider's windows allowed by the user's filter. Windows whose reset has passed since the last
+    /// The account's windows allowed by the user's filter. Windows whose reset has passed since the last
     /// successful fetch (offline, rate limited, or loaded from disk) are shown as reset, not with stale usage.
-    public func visibleWindows(for providerID: ProviderID, now: Date = Date()) -> [QuotaWindow] {
-        guard let snapshot = snapshots[providerID] else { return [] }
-        let prefs = settings.preferences(for: providerID)
+    public func visibleWindows(for accountID: AccountID, now: Date = Date()) -> [QuotaWindow] {
+        guard let snapshot = snapshots[accountID] else { return [] }
+        let prefs = settings.preferences(for: accountID.provider)
         return snapshot.windows
             .filter { prefs.allows($0) }
             .map { $0.resolvingPassedReset(at: now) }
     }
 
-    /// Short and weekly window summaries for each enabled provider, in display order.
+    /// Short and weekly window summaries for each active account, in display order.
     public func usageSummaries(now: Date = Date()) -> [ProviderUsageSummary] {
-        ProviderID.allCases
-            .filter { settings.preferences(for: $0).isEnabled }
-            .map { UsageSummaryMath.summary(for: $0, windows: visibleWindows(for: $0, now: now)) }
+        settings.activeAccounts.map { account in
+            UsageSummaryMath.summary(
+                for: account.id,
+                accountLabel: account.displayLabel,
+                windows: visibleWindows(for: account.id, now: now)
+            )
+        }
     }
 
     public func setProviderEnabled(_ enabled: Bool, for providerID: ProviderID) {
         var prefs = settings.preferences(for: providerID)
         prefs.isEnabled = enabled
         settings.providerPreferences[providerID] = prefs
+        let accounts = settings.accounts(for: providerID).map(\.id)
         if !enabled {
-            sessionGenerations[providerID, default: 0] += 1
             resetAnnouncements.removeValue(forKey: providerID)
-            detectedResets.removeValue(forKey: providerID)
-            scheduledTasks.removeValue(forKey: providerID)?.cancel()
+            for accountID in accounts {
+                sessionGenerations[accountID, default: 0] += 1
+                detectedResets.removeValue(forKey: accountID)
+                scheduledTasks.removeValue(forKey: accountID)?.cancel()
+            }
             return
         }
 
-        refreshStates[providerID] = SmartRefreshState()
+        let active = accounts.filter { settings.isActive($0) }
+        for accountID in active {
+            refreshStates[accountID] = SmartRefreshState()
+        }
         Task { [weak self] in
-            await self?.refreshProviders([providerID], bypassBackoff: true)
+            await self?.refreshAccounts(active, bypassBackoff: true)
         }
         // Cached providers answer from the cache, so only the newly enabled one is requested.
         Task { [weak self] in
@@ -311,152 +415,170 @@ public final class QuotaStore {
 
     // MARK: - Private
 
-    private func refreshProviderIfAllowed(_ providerID: ProviderID, bypassBackoff: Bool) async -> Bool {
-        let backoff = backoffStates[providerID] ?? .initial
+    private func refreshAccountIfAllowed(_ accountID: AccountID, bypassBackoff: Bool) async -> Bool {
+        let backoff = backoffStates[accountID] ?? .initial
         if !bypassBackoff, !FetchBackoffPolicy.shouldFetch(backoff, now: Date()) {
             let remaining = Int((backoff.retryNotBefore?.timeIntervalSinceNow ?? 0).rounded(.up))
             AppLogger.store.info(
-                "\(providerID.rawValue, privacy: .public) automatic refresh skipped: backing off \(remaining, privacy: .public)s after \(backoff.consecutiveFailures, privacy: .public) failure(s)"
+                "\(accountID.logName, privacy: .public) automatic refresh skipped: backing off \(remaining, privacy: .public)s after \(backoff.consecutiveFailures, privacy: .public) failure(s)"
             )
-            scheduleNextRefresh(for: providerID)
+            scheduleNextRefresh(for: accountID)
             return false
         }
-        return await refreshProvider(providerID)
+        return await refreshAccount(accountID)
     }
 
     @discardableResult
-    private func refreshProvider(_ providerID: ProviderID) async -> Bool {
-        let generation = sessionGenerations[providerID, default: 0]
-        while let existing = inFlightProviderTasks[providerID] {
-            if inFlightGenerations[providerID] == generation {
+    private func refreshAccount(_ accountID: AccountID) async -> Bool {
+        let generation = sessionGenerations[accountID, default: 0]
+        while let existing = inFlightProviderTasks[accountID] {
+            if inFlightGenerations[accountID] == generation {
                 return await existing.value
             }
             // Started before a sign-in or sign-out: its answer belongs to the old login, so fetch again after it.
             _ = await existing.value
         }
 
-        guard let provider = providers[providerID] else {
-            refreshingProviders.remove(providerID)
+        guard settings.account(accountID) != nil, let provider = provider(for: accountID) else {
+            refreshingAccounts.remove(accountID)
             return false
         }
 
-        refreshingProviders.insert(providerID)
-        lastRequestAt[providerID] = Date()
+        refreshingAccounts.insert(accountID)
+        lastRequestAt[accountID] = Date()
         let task = Task<Bool, Never> { [weak self] in
             guard let self else { return false }
             defer {
-                self.refreshingProviders.remove(providerID)
-                self.inFlightProviderTasks[providerID] = nil
-                self.scheduleNextRefresh(for: providerID)
+                self.refreshingAccounts.remove(accountID)
+                self.inFlightProviderTasks[accountID] = nil
+                self.scheduleNextRefresh(for: accountID)
             }
 
             do {
                 let snapshot = try await provider.fetchUsage()
-                guard self.sessionGenerations[providerID, default: 0] == generation else { return false }
-                if let previous = self.snapshots[providerID],
-                   let detected = DetectedReset.detect(previous: previous, current: snapshot, now: Date())
-                {
-                    self.detectedResets[providerID] = detected
-                    AppLogger.store.info(
-                        "\(providerID.rawValue, privacy: .public) early reset detected: \(detected.windows.map(\.id).joined(separator: ","), privacy: .public)"
-                    )
-                }
-                self.snapshots[providerID] = snapshot
-                self.snapshotStore.save(self.snapshots)
-                self.connectionStatuses[providerID] = .connected
-                self.refreshStates[providerID, default: SmartRefreshState()].record(snapshot)
-                self.backoffStates[providerID] = .initial
-                self.lastUpdatedAt = Date()
-                let mode = self.refreshStates[providerID]?.mode ?? .active
-                AppLogger.store.info(
-                    "\(providerID.rawValue, privacy: .public) fetched; next in \(Int(mode.interval), privacy: .public)s (\(String(describing: mode), privacy: .public))"
-                )
+                guard self.sessionGenerations[accountID, default: 0] == generation else { return false }
+                self.recordSuccess(snapshot, for: accountID)
                 return true
             } catch {
-                guard self.sessionGenerations[providerID, default: 0] == generation else { return false }
-                self.recordFailure(error, for: providerID)
+                guard self.sessionGenerations[accountID, default: 0] == generation else { return false }
+                self.recordFailure(error, for: accountID)
                 return false
             }
         }
-        inFlightProviderTasks[providerID] = task
-        inFlightGenerations[providerID] = generation
+        inFlightProviderTasks[accountID] = task
+        inFlightGenerations[accountID] = generation
         return await task.value
     }
 
-    private func recordFailure(_ error: Error, for providerID: ProviderID) {
+    private func recordSuccess(_ snapshot: ProviderQuotaSnapshot, for accountID: AccountID) {
+        let previous = snapshots[accountID]
+        // The CLI login of a primary account can switch to another person; never compare their usage.
+        let sameIdentity = previous?.accountLabel == nil || snapshot.accountLabel == nil
+            || previous?.accountLabel == snapshot.accountLabel
+        if let previous, sameIdentity,
+           let detected = DetectedReset.detect(previous: previous, current: snapshot, now: Date())
+        {
+            detectedResets[accountID] = detected
+            AppLogger.store.info(
+                "\(accountID.logName, privacy: .public) early reset detected: \(detected.windows.map(\.id).joined(separator: ","), privacy: .public)"
+            )
+        } else if !sameIdentity {
+            detectedResets.removeValue(forKey: accountID)
+        }
+        if let label = snapshot.accountLabel, !label.isEmpty,
+           let index = settings.accounts.firstIndex(where: { $0.id == accountID }),
+           settings.accounts[index].email != label
+        {
+            settings.accounts[index].email = label
+        }
+        snapshots[accountID] = snapshot
+        snapshotStore.save(snapshots)
+        connectionStatuses[accountID] = .connected
+        refreshStates[accountID, default: SmartRefreshState()].record(snapshot)
+        backoffStates[accountID] = .initial
+        lastUpdatedAt = Date()
+        let mode = refreshStates[accountID]?.mode ?? .active
+        AppLogger.store.info(
+            "\(accountID.logName, privacy: .public) fetched; next in \(Int(mode.interval), privacy: .public)s (\(String(describing: mode), privacy: .public))"
+        )
+    }
+
+    private func recordFailure(_ error: Error, for accountID: AccountID) {
         if let providerError = error as? QuotaProviderError {
-            connectionStatuses[providerID] = providerError.connectionStatus
+            connectionStatuses[accountID] = providerError.connectionStatus
         } else {
-            connectionStatuses[providerID] = .error(.message(error.localizedDescription))
+            connectionStatuses[accountID] = .error(.message(error.localizedDescription))
         }
 
         let now = Date()
         guard let failure = FetchBackoffPolicy.failure(for: error, now: now) else {
             AppLogger.store.warning(
-                "\(providerID.rawValue, privacy: .public) fetch failed: \(String(describing: error), privacy: .public)"
+                "\(accountID.logName, privacy: .public) fetch failed: \(String(describing: error), privacy: .public)"
             )
             return
         }
         let next = FetchBackoffPolicy.recordFailure(
-            backoffStates[providerID] ?? .initial,
+            backoffStates[accountID] ?? .initial,
             failure: failure,
             now: now,
             jitterFraction: Double.random(in: 0...FetchBackoffPolicy.maxJitterFraction)
         )
-        backoffStates[providerID] = next
+        backoffStates[accountID] = next
         let delay = Int((next.retryNotBefore?.timeIntervalSince(now) ?? 0).rounded(.up))
         AppLogger.store.warning(
-            "\(providerID.rawValue, privacy: .public) fetch failed: \(String(describing: error), privacy: .public); backing off \(delay, privacy: .public)s after \(next.consecutiveFailures, privacy: .public) failure(s)"
+            "\(accountID.logName, privacy: .public) fetch failed: \(String(describing: error), privacy: .public); backing off \(delay, privacy: .public)s after \(next.consecutiveFailures, privacy: .public) failure(s)"
         )
     }
 
-    /// Plans the provider's next automatic fetch after its smart interval, or later if it is backing off.
+    /// Plans the account's next automatic fetch after its smart interval, or later if it is backing off.
     /// Called after every request, so a manual or popover fetch pushes the timer back instead of letting
     /// the scheduled one follow seconds later.
-    private func scheduleNextRefresh(for providerID: ProviderID) {
-        scheduledTasks.removeValue(forKey: providerID)?.cancel()
-        guard isStarted, settings.preferences(for: providerID).isEnabled else { return }
+    private func scheduleNextRefresh(for accountID: AccountID) {
+        scheduledTasks.removeValue(forKey: accountID)?.cancel()
+        guard isStarted, settings.isActive(accountID) else { return }
 
         // While a reset is announced as imminent, keep polling every minute so it shows up right away.
-        let watching = resetAnnouncements[providerID].map { $0.kind == .watch && $0.isActive(at: Date()) } ?? false
-        let interval = watching ? SmartRefreshMode.active.interval : (refreshStates[providerID] ?? SmartRefreshState()).interval
+        let watching = resetAnnouncements[accountID.provider].map { $0.kind == .watch && $0.isActive(at: Date()) } ?? false
+        let interval = watching ? SmartRefreshMode.active.interval : (refreshStates[accountID] ?? SmartRefreshState()).interval
         var dueAt = Date().addingTimeInterval(interval)
-        if let notBefore = backoffStates[providerID]?.retryNotBefore, notBefore > dueAt {
+        if let notBefore = backoffStates[accountID]?.retryNotBefore, notBefore > dueAt {
             dueAt = notBefore
         }
-        scheduledTasks[providerID] = Task { [weak self] in
+        scheduledTasks[accountID] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(max(0, dueAt.timeIntervalSinceNow)))
             guard !Task.isCancelled, let self else { return }
-            // Detach first: the fetch reschedules this provider, and cancelling the running task
+            // Detach first: the fetch reschedules this account, and cancelling the running task
             // would cancel its in-flight announcement request too.
-            self.scheduledTasks[providerID] = nil
-            await self.refreshProviders([providerID], bypassBackoff: false)
+            self.scheduledTasks[accountID] = nil
+            await self.refreshAccounts([accountID], bypassBackoff: false)
         }
     }
 
-    private func probeDisabledProviderStatus(_ providerID: ProviderID) async {
-        guard let provider = providers[providerID] else {
-            connectionStatuses[providerID] = .unknown
+    private func probeInactiveAccountStatus(_ accountID: AccountID) async {
+        guard let provider = provider(for: accountID) else {
+            connectionStatuses[accountID] = .unknown
             return
         }
-        connectionStatuses[providerID] = await provider.checkConnectionStatus()
+        let status = await provider.checkConnectionStatus()
+        guard settings.account(accountID) != nil else { return }
+        connectionStatuses[accountID] = status
     }
 
-    private func applyPassiveStatusCheck(_ probed: ProviderConnectionStatus, for providerID: ProviderID) {
-        let current = connectionStatuses[providerID] ?? .unknown
+    private func applyPassiveStatusCheck(_ probed: ProviderConnectionStatus, for accountID: AccountID) {
+        let current = connectionStatuses[accountID] ?? .unknown
         switch probed {
         case .notInstalled, .loginRequired, .sessionExpired, .keychainDenied:
-            connectionStatuses[providerID] = probed
+            connectionStatuses[accountID] = probed
         case .connected:
             switch current {
             case .unknown, .notInstalled, .connected:
-                connectionStatuses[providerID] = .connected
+                connectionStatuses[accountID] = .connected
             case .loginRequired, .sessionExpired, .keychainDenied, .rateLimited, .error:
                 // Keep active fetch failures until an actual fetch succeeds.
                 break
             }
         case .unknown, .rateLimited, .error:
-            connectionStatuses[providerID] = probed
+            connectionStatuses[accountID] = probed
         }
     }
 

@@ -25,13 +25,15 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @Bindable var store: QuotaStore
     @Bindable var launchAtLogin: LaunchAtLoginManager
-    var claudeLogin: ClaudeLoginCoordinator
+    var accountLogin: AccountLoginCoordinator
     @Binding var menuBarStyle: MenuBarStyle
     @Binding var chartLayout: PopoverChartLayout
     @Binding var resetLayout: PopoverResetLayout
 
     @State private var selectedTab: SettingsTab = .general
     @State private var selectedProvider: ProviderID = .claude
+    @State private var pendingRemoval: ProviderAccount?
+    @State private var accountDropTarget: AccountID?
 
     var body: some View {
         VStack(spacing: DesignTokens.Spacing.none) {
@@ -41,13 +43,8 @@ struct SettingsView: View {
         }
         .frame(width: DesignTokens.Layout.settingsWidth)
         .frame(minHeight: DesignTokens.Layout.settingsMinHeight)
-        // The provider deletes a dead login on its own; follow it so the sign-in button comes back.
-        .onChange(of: store.connectionStatuses[.claude]) {
-            claudeLogin.reloadAccount()
-        }
         .task {
             launchAtLogin.refresh()
-            claudeLogin.reloadAccount()
             await store.refreshConnectionStatuses()
         }
     }
@@ -190,7 +187,6 @@ struct SettingsView: View {
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
                 Spacer()
                 Button {
-                    claudeLogin.reloadAccount()
                     Task { await store.refreshConnectionStatuses(forceVerify: true) }
                 } label: {
                     Label(L10n.string("action.recheck"), systemImage: "arrow.triangle.2.circlepath")
@@ -212,7 +208,9 @@ struct SettingsView: View {
     private func providerSelectorPill(_ provider: ProviderID) -> some View {
         let isSelected = selectedProvider == provider
         let prefs = store.settings.preferences(for: provider)
-        let status = store.connectionStatuses[provider] ?? .unknown
+        let activeStatuses = store.settings.accounts(for: provider)
+            .filter(\.isEnabled)
+            .map { store.status(of: $0.id) }
 
         return Button {
             selectedProvider = provider
@@ -224,7 +222,7 @@ struct SettingsView: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 Circle()
-                    .fill(statusDotColor(status: status, isEnabled: prefs.isEnabled))
+                    .fill(statusDotColor(statuses: activeStatuses, isEnabled: prefs.isEnabled))
                     .frame(
                         width: DesignTokens.Layout.settingsStatusDotSize,
                         height: DesignTokens.Layout.settingsStatusDotSize
@@ -253,9 +251,7 @@ struct SettingsView: View {
 
     private func providerDetailForm(for provider: ProviderID) -> some View {
         let prefs = store.settings.preferences(for: provider)
-        let status = store.connectionStatuses[provider] ?? .unknown
-        let modelWindows = (store.snapshots[provider]?.windows ?? [])
-            .filter { $0.category == .modelSpecific }
+        let modelWindows = discoveredModelWindows(for: provider)
 
         return Form {
             Section {
@@ -269,23 +265,11 @@ struct SettingsView: View {
                     }
                 }
                 .toggleStyle(.switch)
-
-                LabeledContent(L10n.string("settings.provider.status")) {
-                    if prefs.isEnabled {
-                        connectionBadge(status, provider: provider)
-                    } else {
-                        Text(L10n.string("settings.provider.disabled"))
-                            .font(.system(size: DesignTokens.Typography.captionSize))
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                    }
-                }
-
-                if provider == .claude {
-                    claudeAccountRows
-                }
             } header: {
                 Text(L10n.string("settings.section.provider_connection"))
             }
+
+            accountsSection(for: provider, isProviderEnabled: prefs.isEnabled)
 
             if prefs.isEnabled {
                 Section {
@@ -350,6 +334,32 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .font(.system(size: DesignTokens.Typography.bodySize))
+        .confirmationDialog(
+            pendingRemoval.map { L10n.format("settings.account.remove_confirm_title", removalTitle($0)) } ?? "",
+            isPresented: Binding(
+                get: { pendingRemoval != nil },
+                set: { if !$0 { pendingRemoval = nil } }
+            ),
+            presenting: pendingRemoval
+        ) { account in
+            Button(L10n.string("settings.account.remove"), role: .destructive) {
+                accountLogin.remove(account)
+                pendingRemoval = nil
+            }
+            Button(L10n.string("action.cancel"), role: .cancel) {
+                pendingRemoval = nil
+            }
+        } message: { _ in
+            Text(L10n.string("settings.account.remove_confirm_message"))
+        }
+    }
+
+    /// Model-scoped windows reported by any of the provider's accounts, once each.
+    private func discoveredModelWindows(for provider: ProviderID) -> [QuotaWindow] {
+        var seen = Set<String>()
+        return store.settings.accounts(for: provider)
+            .flatMap { store.snapshots[$0.id]?.windows ?? [] }
+            .filter { $0.category == .modelSpecific && seen.insert($0.id).inserted }
     }
 
     private func isParentCadenceEnabled(for window: QuotaWindow, prefs: ProviderLimitPreferences) -> Bool {
@@ -361,89 +371,229 @@ struct SettingsView: View {
         }
     }
 
-    private func statusDotColor(status: ProviderConnectionStatus, isEnabled: Bool) -> Color {
-        guard isEnabled else {
+    /// Green only when every monitored account is connected.
+    private func statusDotColor(statuses: [ProviderConnectionStatus], isEnabled: Bool) -> Color {
+        guard isEnabled, !statuses.isEmpty else {
             return DesignTokens.Colors.statusNeutral
         }
-        return status.isHealthy
+        return statuses.allSatisfy(\.isHealthy)
             ? DesignTokens.Colors.statusHealthy
             : DesignTokens.Colors.statusWarning
     }
 
-    private func connectionBadge(_ status: ProviderConnectionStatus, provider: ProviderID) -> some View {
-        let color: Color = status.isHealthy
-            ? DesignTokens.Colors.statusHealthy
-            : DesignTokens.Colors.statusWarning
-        let icon = status.isHealthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-        return HStack(spacing: DesignTokens.Spacing.xxs) {
-            Image(systemName: icon)
-                .font(.system(size: DesignTokens.Typography.captionSize))
-            Text(L10n.statusText(status, provider: provider))
-                .font(.system(size: DesignTokens.Typography.captionSize, weight: .medium))
-        }
-        .foregroundStyle(color)
-    }
+    // MARK: - Accounts
 
-    // MARK: - Claude Account
-
-    @ViewBuilder
-    private var claudeAccountRows: some View {
-        if claudeLogin.isSignedIn {
-            LabeledContent(L10n.string("settings.claude.account")) {
-                Text(claudeLogin.accountEmail ?? L10n.string("popover.no_value"))
-                    .font(.system(size: DesignTokens.Typography.captionSize))
-                    .foregroundStyle(DesignTokens.Colors.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+    private func accountsSection(for provider: ProviderID, isProviderEnabled: Bool) -> some View {
+        let accounts = store.settings.accounts(for: provider)
+        return Section {
+            ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
+                accountRow(account, position: index + 1, isProviderEnabled: isProviderEnabled, isReorderable: accounts.count > 1)
             }
-            HStack {
-                Spacer()
-                Button(L10n.string("settings.claude.sign_out"), role: .destructive) {
-                    claudeLogin.signOut()
+            addAccountRow(for: provider)
+        } header: {
+            Text(L10n.string("settings.section.accounts"))
+        } footer: {
+            Text(L10n.string("settings.accounts.footer"))
+                .font(.system(size: DesignTokens.Typography.captionSize))
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+        }
+    }
+
+    private func accountRow(
+        _ account: ProviderAccount,
+        position: Int,
+        isProviderEnabled: Bool,
+        isReorderable: Bool
+    ) -> some View {
+        let status = store.status(of: account.id)
+        let isActive = isProviderEnabled && account.isEnabled
+        let needsSignIn = account.credentialSource == .appManaged && (status == .loginRequired || status == .sessionExpired)
+        let signingIn = accountLogin.isInProgress && accountLogin.target == account.id
+
+        return HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+            if isReorderable {
+                reorderHandle(for: account, title: L10n.accountTitle(account, position: position))
+            }
+
+            Circle()
+                .fill(statusDotColor(statuses: [status], isEnabled: isActive))
+                .frame(width: DesignTokens.Layout.settingsStatusDotSize, height: DesignTokens.Layout.settingsStatusDotSize)
+                .padding(.top, DesignTokens.Spacing.xs)
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxxs) {
+                TextField(
+                    L10n.string("settings.account.nickname_placeholder"),
+                    text: Binding(
+                        get: { account.nickname ?? "" },
+                        set: { store.setNickname($0, for: account.id) }
+                    ),
+                    prompt: Text(L10n.accountTitle(account, position: position))
+                )
+                .textFieldStyle(.plain)
+                .labelsHidden()
+                .font(.system(size: DesignTokens.Typography.bodySize, weight: .medium))
+
+                Text(accountDetail(account, status: status, isActive: isActive))
+                    .font(.system(size: DesignTokens.Typography.captionSize))
+                    .foregroundStyle(
+                        isActive && !status.isHealthy && status != .unknown
+                            ? DesignTokens.Colors.statusWarning
+                            : DesignTokens.Colors.textSecondary
+                    )
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+
+                if store.isDuplicate(account.id) {
+                    Label(L10n.string("settings.account.duplicate"), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: DesignTokens.Typography.captionSize))
+                        .foregroundStyle(DesignTokens.Colors.statusWarning)
                 }
             }
-        } else if claudeLogin.isInProgress {
+
+            Spacer(minLength: DesignTokens.Spacing.xs)
+
+            if needsSignIn && !signingIn {
+                Button(L10n.string("settings.account.sign_in_again")) {
+                    accountLogin.signIn(provider: account.provider, existing: account.id)
+                }
+                .controlSize(.small)
+                .disabled(accountLogin.isInProgress)
+            }
+
+            Toggle("", isOn: Binding(
+                get: { account.isEnabled },
+                set: { store.setAccountEnabled($0, for: account.id) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .disabled(!isProviderEnabled)
+
+            if account.credentialSource == .appManaged {
+                Menu {
+                    Button(L10n.string("settings.account.sign_in_again")) {
+                        accountLogin.signIn(provider: account.provider, existing: account.id)
+                    }
+                    .disabled(accountLogin.isInProgress)
+                    Divider()
+                    Button(L10n.string("settings.account.remove"), role: .destructive) {
+                        pendingRemoval = account
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: DesignTokens.Layout.iconMediumSize))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L10n.string("action.more"))
+            }
+        }
+        .opacity(isActive ? 1.0 : DesignTokens.Opacity.disabledControl)
+        .help(account.credentialSource == .systemCLI ? L10n.string("settings.account.system_cli_hint") : "")
+        .background {
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.sm)
+                .fill(accountDropTarget == account.id ? DesignTokens.Colors.dropTargetBackground : DesignTokens.Colors.clear)
+                .padding(-DesignTokens.Spacing.xxs)
+        }
+        .dropDestination(for: String.self) { items, _ in
+            accountDropTarget = nil
+            guard isReorderable,
+                  let moved = items.first.flatMap(AccountID.init(rawValue:)),
+                  moved.provider == account.provider
+            else {
+                return false
+            }
+            store.moveAccount(moved, onto: account.id)
+            return true
+        } isTargeted: { targeted in
+            if targeted {
+                accountDropTarget = account.id
+            } else if accountDropTarget == account.id {
+                accountDropTarget = nil
+            }
+        }
+    }
+
+    /// Drag it onto another account of the provider to take that account's place in the order.
+    private func reorderHandle(for account: ProviderAccount, title: String) -> some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: DesignTokens.Layout.iconSmallSize))
+            .foregroundStyle(DesignTokens.Colors.textSecondary)
+            .padding(.top, DesignTokens.Spacing.xxs)
+            .contentShape(Rectangle())
+            .draggable(account.id.rawValue) {
+                Text(title)
+                    .font(.system(size: DesignTokens.Typography.bodySize, weight: .medium))
+                    .padding(.horizontal, DesignTokens.Spacing.sm)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+            }
+            .help(L10n.string("settings.account.reorder_hint"))
+            .accessibilityLabel(L10n.string("settings.account.reorder_hint"))
+    }
+
+    /// Email under a nickname, then the connection status.
+    private func accountDetail(_ account: ProviderAccount, status: ProviderConnectionStatus, isActive: Bool) -> String {
+        var parts: [String] = []
+        if let email = account.email, !email.isEmpty, account.displayLabel != email {
+            parts.append(email)
+        }
+        parts.append(isActive ? L10n.statusText(status, account: account.id) : L10n.string("settings.provider.disabled"))
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func addAccountRow(for provider: ProviderID) -> some View {
+        if accountLogin.isInProgress(for: provider) {
             HStack(spacing: DesignTokens.Spacing.sm) {
                 ProgressView().controlSize(.small)
-                Text(L10n.string(claudeLogin.phase == .exchanging ? "settings.claude.exchanging" : "settings.claude.waiting"))
+                Text(L10n.string(accountLogin.phase == .exchanging ? "settings.account.exchanging" : "settings.account.waiting"))
                     .font(.system(size: DesignTokens.Typography.captionSize))
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
                 Spacer()
-                if claudeLogin.phase == .waitingForBrowser {
-                    Button(L10n.string("settings.claude.reopen_browser")) {
-                        claudeLogin.reopenBrowser()
+                if accountLogin.canReopenBrowser {
+                    Button(L10n.string("settings.account.reopen_browser")) {
+                        accountLogin.reopenBrowser()
                     }
                 }
                 Button(L10n.string("action.cancel")) {
-                    claudeLogin.cancel()
+                    accountLogin.cancel()
                 }
             }
         } else {
             HStack(spacing: DesignTokens.Spacing.sm) {
-                if case let .failed(failure) = claudeLogin.phase {
-                    Text(claudeFailureText(failure))
+                if let failure = accountLogin.failure(for: provider) {
+                    Text(failureText(failure, provider: provider))
                         .font(.system(size: DesignTokens.Typography.captionSize))
                         .foregroundStyle(DesignTokens.Colors.statusWarning)
                 }
                 Spacer()
                 Button {
-                    claudeLogin.signIn()
+                    accountLogin.signIn(provider: provider)
                 } label: {
-                    Label(L10n.string("settings.claude.sign_in"), systemImage: "person.crop.circle.badge.checkmark")
+                    Label(L10n.string("settings.account.add"), systemImage: "person.crop.circle.badge.plus")
                 }
-                .buttonStyle(.borderedProminent)
+                .disabled(accountLogin.isInProgress)
             }
         }
     }
 
-    private func claudeFailureText(_ failure: ClaudeLoginCoordinator.Failure) -> String {
+    private func removalTitle(_ account: ProviderAccount) -> String {
+        let accounts = store.settings.accounts(for: account.provider)
+        let position = (accounts.firstIndex { $0.id == account.id } ?? 0) + 1
+        return L10n.accountTitle(account, position: position)
+    }
+
+    private func failureText(_ failure: AccountLoginCoordinator.Failure, provider: ProviderID) -> String {
         switch failure {
         case .portUnavailable:
             let ports = ClaudeOAuthClient.Config.callbackPorts.map(String.init).joined(separator: "/")
-            return L10n.format("settings.claude.error.port", ports)
-        case .timedOut: return L10n.string("settings.claude.error.timeout")
-        case .denied: return L10n.string("settings.claude.error.denied")
-        case .failed: return L10n.string("settings.claude.error.failed")
+            return L10n.format("settings.account.error.port", ports)
+        case .timedOut: return L10n.string("settings.account.error.timeout")
+        case .denied: return L10n.string("settings.account.error.denied")
+        case .failed: return L10n.string("settings.account.error.failed")
+        case .notInstalled: return L10n.format("settings.account.error.not_installed", provider.displayName)
+        case .duplicate: return L10n.string("settings.account.error.duplicate")
         }
     }
 }
