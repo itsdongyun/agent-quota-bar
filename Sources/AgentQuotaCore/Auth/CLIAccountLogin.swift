@@ -110,7 +110,7 @@ public enum QuotaProviderFactory {
     public static func make(_ account: AccountID, storage: ManagedAccountStorage = .standard) -> any QuotaProvider {
         switch account.provider {
         case .claude:
-            return ClaudeQuotaProvider(credentialStore: KeychainClaudeCredentialStore.forAccount(account.key))
+            return ClaudeQuotaProvider(credentialStore: FileClaudeCredentialStore.forAccount(account.key))
         case .codex:
             return account.isPrimary
                 ? CodexQuotaProvider()

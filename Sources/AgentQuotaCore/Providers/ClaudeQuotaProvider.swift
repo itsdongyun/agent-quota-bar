@@ -16,7 +16,7 @@ public actor ClaudeQuotaProvider: QuotaProvider {
 
     public init(
         transport: HTTPTransport = EphemeralHTTPTransport.shared,
-        credentialStore: ClaudeCredentialStoring = KeychainClaudeCredentialStore.shared,
+        credentialStore: ClaudeCredentialStoring = FileClaudeCredentialStore.shared,
         nowProvider: @escaping @Sendable () -> Date = Date.init
     ) {
         self.client = ClaudeOAuthClient(transport: transport, nowProvider: nowProvider)
@@ -28,7 +28,7 @@ public actor ClaudeQuotaProvider: QuotaProvider {
         do {
             return try credentialStore.load() == nil ? .loginRequired : .connected
         } catch {
-            return .keychainDenied
+            return .loginRequired
         }
     }
 

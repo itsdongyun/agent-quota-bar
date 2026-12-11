@@ -16,85 +16,79 @@ public struct ClaudeCredentials: Codable, Sendable, Equatable {
     }
 }
 
-/// Storage for the app's Claude login. `load()` throws `QuotaProviderError.keychainDenied` when access is refused.
+/// Storage for the app's Claude login.
 public protocol ClaudeCredentialStoring: Sendable {
     func load() throws -> ClaudeCredentials?
     func save(_ credentials: ClaudeCredentials) throws
     func delete()
 }
 
-/// Keeps each Claude account's login in its own app-owned Keychain item (`kSecAttrAccount` = the account key)
-/// and caches it in memory, so polling reads the Keychain once.
-public final class KeychainClaudeCredentialStore: ClaudeCredentialStoring, @unchecked Sendable {
-    public static let defaultService = "com.agentquotabar.app.claude-oauth"
-
+/// Keeps each Claude account's login in a JSON file readable by the current user only
+/// (`accounts/claude/<key>/credentials.json` under Application Support) and caches it in memory.
+///
+/// A file, not the Keychain: the app is ad-hoc signed, so every build looked like a new app to the Keychain
+/// and asked for the password again at each launch. The token only has the read-only `user:profile` scope,
+/// and the Codex and Antigravity logins the app manages are files too.
+public final class FileClaudeCredentialStore: ClaudeCredentialStoring, @unchecked Sendable {
     private static let registryLock = NSLock()
-    nonisolated(unsafe) private static var registry: [String: KeychainClaudeCredentialStore] = [:]
+    nonisolated(unsafe) private static var registry: [String: FileClaudeCredentialStore] = [:]
 
     /// The one store of an account. The provider and the sign-in flow must share it: a token the provider
-    /// rotates is cached here before the Keychain write, and a second instance would not see it.
-    public static func forAccount(_ key: String) -> KeychainClaudeCredentialStore {
+    /// rotates is cached here before the file write, and a second instance would not see it.
+    public static func forAccount(_ key: String) -> FileClaudeCredentialStore {
         registryLock.withLock {
             if let existing = registry[key] { return existing }
-            let store = KeychainClaudeCredentialStore(account: key)
+            let store = FileClaudeCredentialStore(
+                directoryURL: ManagedAccountStorage.standard.homeURL(for: AccountID(provider: .claude, key: key)),
+                legacyKeychain: LegacyKeychainClaudeCredentials(account: key)
+            )
             registry[key] = store
             return store
         }
     }
 
-    /// The primary account's item, the single login of versions before multi-account support.
-    public static var shared: KeychainClaudeCredentialStore { forAccount(AccountID.primaryKey) }
+    /// The primary account's store, the single login of versions before multi-account support.
+    public static var shared: FileClaudeCredentialStore { forAccount(AccountID.primaryKey) }
 
-    private let service: String
-    private let account: String
+    private let directoryURL: URL
+    private let legacyKeychain: LegacyKeychainClaudeCredentials?
     private let lock = NSLock()
     private var cache: ClaudeCredentials??
 
-    public init(service: String = KeychainClaudeCredentialStore.defaultService, account: String = AccountID.primaryKey) {
-        self.service = service
-        self.account = account
+    public init(directoryURL: URL, legacyKeychain: LegacyKeychainClaudeCredentials? = nil) {
+        self.directoryURL = directoryURL
+        self.legacyKeychain = legacyKeychain
     }
 
+    private var fileURL: URL { directoryURL.appendingPathComponent("credentials.json") }
+
     public func load() throws -> ClaudeCredentials? {
-        try lock.withLock {
+        lock.withLock {
             if let cache { return cache }
-            var query = baseQuery()
-            query[kSecReturnData as String] = true
-            query[kSecMatchLimit as String] = kSecMatchLimitOne
-            var result: AnyObject?
-            let status = SecItemCopyMatching(query as CFDictionary, &result)
-            switch status {
-            case errSecSuccess:
-                let decoded = (result as? Data).flatMap { try? JSONDecoder().decode(ClaudeCredentials.self, from: $0) }
-                cache = .some(decoded)
-                return decoded
-            case errSecItemNotFound:
-                cache = .some(nil)
-                return nil
-            default:
-                // Not cached: the user may allow access on the next attempt.
-                AppLogger.provider.warning("Claude login Keychain read failed (OSStatus \(status, privacy: .public))")
-                throw QuotaProviderError.keychainDenied
+            let loaded: ClaudeCredentials?
+            if let data = try? Data(contentsOf: fileURL) {
+                loaded = try? JSONDecoder().decode(ClaudeCredentials.self, from: data)
+            } else if let migrated = legacyKeychain?.take() {
+                // Versions up to 0005 kept the login in the Keychain: move it here once.
+                try? write(migrated)
+                loaded = migrated
+            } else {
+                loaded = nil
             }
+            cache = .some(loaded)
+            return loaded
         }
     }
 
     public func save(_ credentials: ClaudeCredentials) throws {
         try lock.withLock {
-            // Cache first: a rotated refresh token must survive this session even if the Keychain write fails.
+            // Cache first: a rotated refresh token must survive this session even if the file write fails.
             cache = .some(credentials)
-            let data = try JSONEncoder().encode(credentials)
-            let update: [String: Any] = [kSecValueData as String: data]
-            var status = SecItemUpdate(baseQuery() as CFDictionary, update as CFDictionary)
-            if status == errSecItemNotFound {
-                var item = baseQuery()
-                item[kSecValueData as String] = data
-                item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-                status = SecItemAdd(item as CFDictionary, nil)
-            }
-            guard status == errSecSuccess else {
-                AppLogger.provider.error("Claude login Keychain write failed (OSStatus \(status, privacy: .public))")
-                throw QuotaProviderError.keychainDenied
+            do {
+                try write(credentials)
+            } catch {
+                AppLogger.provider.error("Claude login file write failed: \(error.localizedDescription, privacy: .public)")
+                throw error
             }
         }
     }
@@ -102,16 +96,55 @@ public final class KeychainClaudeCredentialStore: ClaudeCredentialStoring, @unch
     public func delete() {
         lock.withLock {
             cache = .some(nil)
-            SecItemDelete(baseQuery() as CFDictionary)
+            try? FileManager.default.removeItem(at: directoryURL)
         }
     }
 
-    private func baseQuery() -> [String: Any] {
-        [
+    private func write(_ credentials: ClaudeCredentials) throws {
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try JSONEncoder().encode(credentials).write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    }
+}
+
+/// The Keychain item older versions kept a Claude login in. Read only to move it to a file, then deleted.
+public struct LegacyKeychainClaudeCredentials: Sendable {
+    public static let service = "com.agentquotabar.app.claude-oauth"
+
+    let account: String
+
+    public init(account: String) {
+        self.account = account
+    }
+
+    /// The stored login, removed from the Keychain once read. `nil` when there is none or access is refused;
+    /// a refused login is signed in again.
+    func take() -> ClaudeCredentials? {
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: Self.service,
             kSecAttrAccount as String: account,
         ]
+        var readQuery = query
+        readQuery[kSecReturnData as String] = true
+        readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        let status = SecItemCopyMatching(readQuery as CFDictionary, &result)
+        guard status == errSecSuccess else {
+            if status != errSecItemNotFound {
+                AppLogger.provider.warning("Legacy Claude Keychain read failed (OSStatus \(status, privacy: .public))")
+            }
+            return nil
+        }
+        guard let credentials = (result as? Data).flatMap({ try? JSONDecoder().decode(ClaudeCredentials.self, from: $0) }) else {
+            return nil
+        }
+        SecItemDelete(query as CFDictionary)
+        return credentials
     }
 }
 

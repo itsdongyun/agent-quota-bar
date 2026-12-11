@@ -5,7 +5,7 @@ import Observation
 /// Signs accounts in and removes them, for every provider. One sign-in runs at a time.
 ///
 /// - Claude: the app's own OAuth flow (system browser → localhost callback → code exchange), saved to the
-///   account's own Keychain item. The Claude Code CLI's tokens are never read or rotated.
+///   account's own file (`FileClaudeCredentialStore`). The Claude Code CLI's tokens are never read or rotated.
 /// - Codex / Antigravity: the CLI's own `login`, run with the CLI pointed at a folder only this app uses
 ///   (`CLIAccountLogin`), so the CLI the user codes with keeps its login.
 ///
@@ -214,7 +214,7 @@ final class AccountLoginCoordinator {
                     self.fail(.duplicate)
                     return
                 }
-                try KeychainClaudeCredentialStore.forAccount(account.key).save(ClaudeCredentials(
+                try FileClaudeCredentialStore.forAccount(account.key).save(ClaudeCredentials(
                     refreshToken: refreshToken,
                     accessToken: tokens.accessToken,
                     expiresAt: tokens.expiresAt,
@@ -301,7 +301,7 @@ final class AccountLoginCoordinator {
 
     private func deleteLogin(_ account: AccountID) {
         if account.provider == .claude {
-            KeychainClaudeCredentialStore.forAccount(account.key).delete()
+            FileClaudeCredentialStore.forAccount(account.key).delete()
         } else if !account.isPrimary {
             storage.removeHome(for: account)
         }

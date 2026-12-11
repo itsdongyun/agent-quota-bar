@@ -291,4 +291,27 @@ final class ClaudeAuthTests: XCTestCase {
             server.stop()
         }
     }
+
+    func testFileStoreKeepsLoginPrivateAndAcrossInstances() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent("claude/default", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent().deletingLastPathComponent()) }
+        let credentials = ClaudeCredentials(refreshToken: "refresh", accessToken: "access", expiresAt: nil, email: "a@b.c")
+
+        XCTAssertNil(try FileClaudeCredentialStore(directoryURL: directory).load())
+        try FileClaudeCredentialStore(directoryURL: directory).save(credentials)
+        XCTAssertEqual(try FileClaudeCredentialStore(directoryURL: directory).load(), credentials)
+
+        let fileManager = FileManager.default
+        let filePermissions = try fileManager.attributesOfItem(atPath: directory.appendingPathComponent("credentials.json").path)[.posixPermissions] as? Int
+        let folderPermissions = try fileManager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int
+        XCTAssertEqual(filePermissions, 0o600)
+        XCTAssertEqual(folderPermissions, 0o700)
+
+        let store = FileClaudeCredentialStore(directoryURL: directory)
+        store.delete()
+        XCTAssertNil(try store.load())
+        XCTAssertFalse(fileManager.fileExists(atPath: directory.path))
+    }
 }

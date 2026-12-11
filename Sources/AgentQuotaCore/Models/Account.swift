@@ -72,7 +72,7 @@ public enum AccountCredentialSource: Equatable, Sendable {
     /// The CLI's own login on this Mac (`~/.codex`, the user's home for `agy`). Read only: the app never
     /// refreshes, rewrites, or signs it out, so the CLI the user codes with is never affected.
     case systemCLI
-    /// A login the app owns: a Keychain item (Claude) or a CLI config folder only this app uses
+    /// A login the app owns: a credentials file (Claude) or a CLI config folder only this app uses
     /// (Codex `CODEX_HOME`, Antigravity `HOME`). Removing the account deletes it locally; the CLI's logout
     /// command is never run, because a server-side revoke could also end the user's own CLI session.
     case appManaged
