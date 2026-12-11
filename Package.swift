@@ -31,6 +31,8 @@ let package = Package(
                 "Resources/AppIcon.icns",
                 "Resources/AppIcon.png",
                 "Resources/AppIcon.svg",
+                "Resources/LogoMark.png",
+                "Resources/LogoMark.svg",
             ],
             resources: [
                 .process("Resources/en.lproj"),

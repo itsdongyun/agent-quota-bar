@@ -153,10 +153,14 @@ func renderIcon(in ctx: CGContext, size: CGFloat) {
 
     let s = box.width
     let center = CGPoint(x: box.midX, y: box.midY)
-    let rOut = s * IconSpec.outerRadiusRatio
-    let rIn = s * IconSpec.innerRadiusRatio
-    let gap = s * IconSpec.gapRatio
+    drawBlades(in: ctx,
+               center: center,
+               rOut: s * IconSpec.outerRadiusRatio,
+               rIn: s * IconSpec.innerRadiusRatio,
+               gap: s * IconSpec.gapRatio)
+}
 
+func drawBlades(in ctx: CGContext, center: CGPoint, rOut: CGFloat, rIn: CGFloat, gap: CGFloat) {
     for i in 0..<3 {
         let rot = IconSpec.baseRotationRad + CGFloat(i) * (2.0 * .pi / 3.0)
         let blade = BladeGeometry.compute(rOut: rOut, rIn: rIn, gap: gap, rotation: rot)
@@ -166,7 +170,17 @@ func renderIcon(in ctx: CGContext, size: CGFloat) {
     }
 }
 
-func writePNG(pixelSize: Int, to url: URL) throws {
+func renderMarkOnly(in ctx: CGContext, size: CGFloat) {
+    let rOut = size * 0.45
+    let scale = rOut / IconSpec.outerRadiusRatio
+    drawBlades(in: ctx,
+               center: CGPoint(x: size / 2.0, y: size / 2.0),
+               rOut: rOut,
+               rIn: scale * IconSpec.innerRadiusRatio,
+               gap: scale * IconSpec.gapRatio)
+}
+
+func writePNG(pixelSize: Int, to url: URL, render: (CGContext, CGFloat) -> Void = renderIcon) throws {
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     guard let ctx = CGContext(data: nil,
                               width: pixelSize,
@@ -179,7 +193,7 @@ func writePNG(pixelSize: Int, to url: URL) throws {
     }
     ctx.setAllowsAntialiasing(true)
     ctx.setShouldAntialias(true)
-    renderIcon(in: ctx, size: CGFloat(pixelSize))
+    render(ctx, CGFloat(pixelSize))
 
     guard let image = ctx.makeImage(),
           let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
@@ -217,18 +231,7 @@ func svgSquirclePath(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat) -> String {
     ].joined(separator: " ")
 }
 
-func makeSVG() -> String {
-    let s = IconSpec.boxSize
-    let pad = IconSpec.padding
-    let cx = IconSpec.canvasSize / 2.0
-    let cy = IconSpec.canvasSize / 2.0
-    let rOut = s * IconSpec.outerRadiusRatio
-    let rIn = s * IconSpec.innerRadiusRatio
-    let gap = s * IconSpec.gapRatio
-
-    let squircle = svgSquirclePath(x: pad, y: pad, w: s, h: s)
-    let rimStroke = IconSpec.canvasSize * IconSpec.rimWidthRatio * 2.0
-
+func svgBladePaths(cx: CGFloat, cy: CGFloat, rOut: CGFloat, rIn: CGFloat, gap: CGFloat) -> [String] {
     var bladePaths: [String] = []
     for i in 0..<3 {
         let rot = IconSpec.baseRotationRad + CGFloat(i) * (2.0 * .pi / 3.0)
@@ -245,6 +248,21 @@ func makeSVG() -> String {
         ].joined(separator: " ")
         bladePaths.append("  <path d=\"\(d)\" fill=\"\(IconSpec.bladeHexes[i])\"/>")
     }
+    return bladePaths
+}
+
+func makeSVG() -> String {
+    let s = IconSpec.boxSize
+    let pad = IconSpec.padding
+    let cx = IconSpec.canvasSize / 2.0
+    let cy = IconSpec.canvasSize / 2.0
+    let squircle = svgSquirclePath(x: pad, y: pad, w: s, h: s)
+    let rimStroke = IconSpec.canvasSize * IconSpec.rimWidthRatio * 2.0
+    let bladePaths = svgBladePaths(cx: cx,
+                                   cy: cy,
+                                   rOut: s * IconSpec.outerRadiusRatio,
+                                   rIn: s * IconSpec.innerRadiusRatio,
+                                   gap: s * IconSpec.gapRatio)
 
     return """
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
@@ -261,6 +279,25 @@ func makeSVG() -> String {
     """
 }
 
+func makeMarkOnlySVG() -> String {
+    let cx = IconSpec.canvasSize / 2.0
+    let cy = IconSpec.canvasSize / 2.0
+    let rOut = IconSpec.canvasSize * 0.45
+    let scale = rOut / IconSpec.outerRadiusRatio
+    let bladePaths = svgBladePaths(cx: cx,
+                                   cy: cy,
+                                   rOut: rOut,
+                                   rIn: scale * IconSpec.innerRadiusRatio,
+                                   gap: scale * IconSpec.gapRatio)
+
+    return """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+    \(bladePaths.joined(separator: "\n"))
+    </svg>
+
+    """
+}
+
 let scriptURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
 let rootURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent()
 let resourcesURL = rootURL.appendingPathComponent("Sources/AgentQuotaBar/Resources", isDirectory: true)
@@ -268,9 +305,13 @@ let resourcesURL = rootURL.appendingPathComponent("Sources/AgentQuotaBar/Resourc
 let svgURL = resourcesURL.appendingPathComponent("AppIcon.svg")
 let pngURL = resourcesURL.appendingPathComponent("AppIcon.png")
 let icnsURL = resourcesURL.appendingPathComponent("AppIcon.icns")
+let markSvgURL = resourcesURL.appendingPathComponent("LogoMark.svg")
+let markPngURL = resourcesURL.appendingPathComponent("LogoMark.png")
 
 try makeSVG().write(to: svgURL, atomically: true, encoding: .utf8)
 try writePNG(pixelSize: 1024, to: pngURL)
+try makeMarkOnlySVG().write(to: markSvgURL, atomically: true, encoding: .utf8)
+try writePNG(pixelSize: 1024, to: markPngURL, render: renderMarkOnly)
 
 let fm = FileManager.default
 let tempDir = fm.temporaryDirectory.appendingPathComponent("AgentQuotaBar-AppIcon-\(UUID().uuidString)", isDirectory: true)
@@ -304,4 +345,4 @@ guard proc.terminationStatus == 0 else {
     throw NSError(domain: "AppIcon", code: Int(proc.terminationStatus))
 }
 
-print("Generated AppIcon.svg, AppIcon.png, AppIcon.icns")
+print("Generated AppIcon.svg, AppIcon.png, AppIcon.icns, LogoMark.svg, LogoMark.png")
