@@ -34,8 +34,8 @@ struct MenuBarRing: Identifiable {
 
     var id: ProviderID { provider }
 
-    /// The number inside the ring: the account with the most room left.
-    var labelFraction: Double? { arcs.last?.fraction }
+    /// The number inside the ring: the most used account.
+    var labelFraction: Double? { arcs.first?.fraction }
 }
 
 /// Menu bar label: one usage ring per enabled provider, always in the provider's color, with no background.

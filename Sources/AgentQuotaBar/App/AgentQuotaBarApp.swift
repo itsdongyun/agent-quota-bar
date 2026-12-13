@@ -53,13 +53,13 @@ struct AgentQuotaBarApp: App {
 
     /// Each ring shows the provider's short-term (5-hour, or daily where that is the short window) usage.
     /// A provider without a short window shows an empty ring. With several accounts, each account gets an
-    /// arc in its shade of the provider color, the most used underneath, and the number is the least used.
+    /// arc in its shade of the provider color, the most used underneath, and the number is the most used.
     private func menuBarRings() -> (rings: [MenuBarRing], accessibilityText: String) {
         var parts: [String] = []
         let now = Date()
         let rings = UsageSummaryMath.shortUsageByProvider(store.usageSummaries(now: now)).map { entry in
             if !entry.usages.isEmpty {
-                let percents = entry.usages.reversed().map { "\(Int($0.usedPercent.rounded()))%" }
+                let percents = entry.usages.map { "\(Int($0.usedPercent.rounded()))%" }
                 parts.append("\(entry.provider.displayName) \(percents.joined(separator: ", "))")
             }
             return MenuBarRing(
