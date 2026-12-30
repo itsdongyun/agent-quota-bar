@@ -52,7 +52,7 @@ struct AgentQuotaBarApp: App {
     }
 
     /// Each ring shows the provider's short-term (5-hour, or daily where that is the short window) usage.
-    /// A provider without a short window has no ring; an empty ring means nothing has been fetched yet.
+    /// A provider without a short window has no ring; an empty ring means its limits are not known yet.
     /// With several accounts, each account gets an arc in its shade of the provider color, the most used
     /// underneath, and the number is the most used.
     private func menuBarRings() -> (rings: [MenuBarRing], accessibilityText: String) {

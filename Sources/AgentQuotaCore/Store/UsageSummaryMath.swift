@@ -26,8 +26,8 @@ public struct ProviderUsageSummary: Identifiable, Equatable, Sendable {
     public let accountLabel: String?
     public let short: QuotaWindow?
     public let weekly: QuotaWindow?
-    /// Whether the account's usage has been fetched. Tells "no such limit" apart from "not known yet"
-    /// when a window is `nil`.
+    /// Whether the account's fetched usage lists any limit, even one at 0% or hidden in settings. Tells
+    /// "no such limit" apart from "not known yet" when a window is `nil`.
     public let hasUsageData: Bool
 
     public var id: AccountID { account }
@@ -141,7 +141,7 @@ public enum UsageSummaryMath {
 
     /// The short-term (5-hour or daily) usage of every account, grouped by provider in display order and
     /// most used first. A provider whose fetched usage has no short window to show (a weekly-only plan, or
-    /// the 5-hour limit switched off) is left out; one with nothing fetched yet gets an entry with no usages.
+    /// the 5-hour limit switched off) is left out; one with no known limits yet gets an entry with no usages.
     public static func shortUsageByProvider(
         _ summaries: [ProviderUsageSummary]
     ) -> [(provider: ProviderID, usages: [AccountShortUsage])] {

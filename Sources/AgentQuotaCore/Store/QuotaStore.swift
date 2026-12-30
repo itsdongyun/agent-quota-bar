@@ -375,7 +375,7 @@ public final class QuotaStore {
                 for: account.id,
                 accountLabel: account.displayLabel,
                 windows: visibleWindows(for: account.id, now: now),
-                hasUsageData: snapshots[account.id] != nil
+                hasUsageData: snapshots[account.id]?.windows.isEmpty == false
             )
         }
     }
