@@ -6,9 +6,9 @@ import AgentQuotaCore
 enum MenuBarStyle: String, CaseIterable, Identifiable {
     /// A single app icon.
     case icon
-    /// One usage ring per provider.
+    /// One usage ring per provider with a short-term limit.
     case rings
-    /// One usage ring per provider with its percentage inside (default).
+    /// The same rings with the percentage inside (default).
     case ringsWithPercent
 
     var id: String { rawValue }
@@ -38,7 +38,7 @@ struct MenuBarRing: Identifiable {
     var labelFraction: Double? { arcs.first?.fraction }
 }
 
-/// Menu bar label: one usage ring per enabled provider, always in the provider's color, with no background.
+/// Menu bar label: one usage ring per enabled provider with a short-term limit, always in the provider's color, with no background.
 /// Rendered to a non-template image so the provider colors survive in the menu bar.
 struct MenuBarIconView: View {
     let style: MenuBarStyle

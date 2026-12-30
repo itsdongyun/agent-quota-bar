@@ -160,6 +160,62 @@ final class MultiAccountStoreTests: XCTestCase {
         XCTAssertEqual(rings.first?.usages.map(\.usedPercent), [70, 20])
     }
 
+    /// The provider's menu bar ring for a parsed usage response: `nil` when it has no ring, no values when
+    /// the ring is empty.
+    private func ringPercents(
+        _ snapshot: ProviderQuotaSnapshot?,
+        showFiveHour: Bool = true
+    ) -> [Double]? {
+        let account = AccountID.primary(snapshot?.provider ?? .codex)
+        let store = QuotaStore(
+            makeProvider: { _ in nil },
+            settingsStore: InMemorySettingsStore(stored: QuotaSettings(
+                providerPreferences: [account.provider: ProviderLimitPreferences(showFiveHour: showFiveHour)],
+                accounts: [ProviderAccount(id: account)]
+            )),
+            snapshotStore: InMemorySnapshotStore(stored: snapshot.map { [account: $0] } ?? [:])
+        )
+        return UsageSummaryMath.shortUsageByProvider(store.usageSummaries()).first?.usages.map(\.usedPercent)
+    }
+
+    private func codexSnapshot(_ json: String) throws -> ProviderQuotaSnapshot {
+        try CodexQuotaProvider.parseUsageResponse(HTTPResponseData(data: Data(json.utf8), statusCode: 200))
+    }
+
+    func testProviderWithoutAShortLimitHasNoRing() throws {
+        let weeklyOnly = try codexSnapshot(
+            #"{"rate_limit":{"primary_window":{"used_percent":30,"limit_window_seconds":604800}}}"#
+        )
+        XCTAssertNil(ringPercents(weeklyOnly))
+        XCTAssertNil(ringPercents(fiveHourSnapshot(.codex, used: 20), showFiveHour: false))
+    }
+
+    func testShortLimitAtZeroPercentKeepsItsRing() throws {
+        let codex = try codexSnapshot(
+            #"{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000}}}"#
+        )
+        XCTAssertEqual(ringPercents(codex), [0])
+        let claude = try ClaudeQuotaProvider.parseUsageResponse(HTTPResponseData(
+            data: Data(#"{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":0,"resets_at":null}}"#.utf8),
+            statusCode: 200
+        ))
+        XCTAssertEqual(ringPercents(claude), [0])
+    }
+
+    func testRingStaysEmptyWhileNoLimitIsKnown() throws {
+        XCTAssertEqual(ringPercents(nil), [])
+        XCTAssertEqual(ringPercents(try codexSnapshot("{}")), [])
+    }
+
+    func testCodexModelLimitKeepsTheRingWhenTheFiveHourLimitIsOff() throws {
+        let snapshot = try codexSnapshot(#"""
+        {"rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":18000}},
+         "additional_rate_limits":[{"limit_name":"Codex-Spark",
+           "rate_limit":{"primary_window":{"used_percent":7,"limit_window_seconds":18000}}}]}
+        """#)
+        XCTAssertEqual(ringPercents(snapshot, showFiveHour: false), [7])
+    }
+
     func testSwitchedOffAccountIsNotFetchedOrShown() async {
         let store = makeStore(
             [.claude: fiveHourSnapshot(.claude, used: 20), work: fiveHourSnapshot(.claude, used: 70)],

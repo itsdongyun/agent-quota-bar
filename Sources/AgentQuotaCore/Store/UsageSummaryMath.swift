@@ -26,15 +26,25 @@ public struct ProviderUsageSummary: Identifiable, Equatable, Sendable {
     public let accountLabel: String?
     public let short: QuotaWindow?
     public let weekly: QuotaWindow?
+    /// Whether the account's fetched usage lists any limit, even one at 0% or hidden in settings. Tells
+    /// "no such limit" apart from "not known yet" when a window is `nil`.
+    public let hasUsageData: Bool
 
     public var id: AccountID { account }
     public var provider: ProviderID { account.provider }
 
-    public init(account: AccountID, accountLabel: String? = nil, short: QuotaWindow?, weekly: QuotaWindow?) {
+    public init(
+        account: AccountID,
+        accountLabel: String? = nil,
+        short: QuotaWindow?,
+        weekly: QuotaWindow?,
+        hasUsageData: Bool = true
+    ) {
         self.account = account
         self.accountLabel = accountLabel
         self.short = short
         self.weekly = weekly
+        self.hasUsageData = hasUsageData
     }
 
     public init(provider: ProviderID, short: QuotaWindow?, weekly: QuotaWindow?) {
@@ -81,7 +91,12 @@ public enum UsageSummaryMath {
         summary(for: .primary(provider), accountLabel: nil, windows: windows)
     }
 
-    public static func summary(for account: AccountID, accountLabel: String?, windows: [QuotaWindow]) -> ProviderUsageSummary {
+    public static func summary(
+        for account: AccountID,
+        accountLabel: String?,
+        windows: [QuotaWindow],
+        hasUsageData: Bool = true
+    ) -> ProviderUsageSummary {
         let provider = account.provider
         func pick(_ target: UsageSlot) -> QuotaWindow? {
             let candidates = windows.filter { slot(for: $0) == target }
@@ -95,7 +110,13 @@ public enum UsageSummaryMath {
             }
             return candidates.max { $0.usedPercent < $1.usedPercent }
         }
-        return ProviderUsageSummary(account: account, accountLabel: accountLabel, short: pick(.short), weekly: pick(.weekly))
+        return ProviderUsageSummary(
+            account: account,
+            accountLabel: accountLabel,
+            short: pick(.short),
+            weekly: pick(.weekly),
+            hasUsageData: hasUsageData
+        )
     }
 
     /// Each shown account's position among its provider's shown accounts (`0` for the first). The views
@@ -119,7 +140,8 @@ public enum UsageSummaryMath {
     }
 
     /// The short-term (5-hour or daily) usage of every account, grouped by provider in display order and
-    /// most used first. A provider without a short window still gets an entry, with no usages.
+    /// most used first. A provider whose fetched usage has no short window to show (a weekly-only plan, or
+    /// the 5-hour limit switched off) is left out; one with no known limits yet gets an entry with no usages.
     public static func shortUsageByProvider(
         _ summaries: [ProviderUsageSummary]
     ) -> [(provider: ProviderID, usages: [AccountShortUsage])] {
@@ -135,6 +157,7 @@ public enum UsageSummaryMath {
                     usedPercent: window.usedPercent
                 )
             }
+            if usages.isEmpty, shown.contains(where: \.hasUsageData) { return nil }
             return (provider, usages.sorted { $0.usedPercent > $1.usedPercent })
         }
     }
