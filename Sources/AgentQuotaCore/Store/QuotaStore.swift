@@ -374,7 +374,8 @@ public final class QuotaStore {
             UsageSummaryMath.summary(
                 for: account.id,
                 accountLabel: account.displayLabel,
-                windows: visibleWindows(for: account.id, now: now)
+                windows: visibleWindows(for: account.id, now: now),
+                hasUsageData: snapshots[account.id] != nil
             )
         }
     }
